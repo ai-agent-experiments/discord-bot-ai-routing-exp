@@ -20,20 +20,28 @@ function projectHeading(name) {
   return { heading, threadName, color: project.color };
 }
 
-function publicPresentation(name, content, stars) {
-  const { heading, threadName, color } = projectHeading(name);
+function publicPresentation(name, content) {
+  const { threadName, color } = projectHeading(name);
   const link = content.match(/\n\nSee the change · <(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+))>$/);
   if (!link) return { threadName, message: { content } };
-  const embed = {
-    title: `${heading} · PR #${link[2]} merged`,
-    url: link[1],
-    description: content.slice(0, link.index),
-    color,
-  };
-  if (Number.isSafeInteger(stars) && stars > 0) {
-    embed.footer = { text: `⭐ ${stars.toLocaleString("en-US")} GitHub ${stars === 1 ? "star" : "stars"}` };
+  const summary = content.slice(0, link.index);
+  // A queued update from the previous release can still contain the old wrapper.
+  const legacyTitle = summary.match(/^A new change landed in [\w.-]+: “(.+)”\.$/)?.[1];
+  const legacyFallback = /^A new change landed in [\w.-]+\. Follow the link to see what it makes possible\.$/;
+  const copy = legacyTitle ? cleanPullRequestTitle(legacyTitle) : legacyFallback.test(summary) ? "" : summary;
+  const embed = { color };
+  if (copy.length > 120) {
+    embed.description = `${copy}\n\n[View PR #${link[2]} on GitHub](${link[1]})`;
+  } else {
+    embed.title = copy || `View PR #${link[2]} on GitHub`;
+    embed.url = link[1];
   }
   return { threadName, message: { embeds: [embed] } };
+}
+
+function cleanPullRequestTitle(title) {
+  const clean = title.replace(/^(?:feat|fix|refactor|perf|docs|test|build|ci|chore|style|revert)(?:\([^()]+\))?!?:\s*/i, "");
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
 const workshopClues = {
@@ -109,9 +117,7 @@ function eventUpdate(body, event, org) {
       /^\.{1,2}$/.test(repo.name) || !Number.isSafeInteger(body.number) || body.number < 1) return;
 
   const title = publicTitle(pullRequest.title);
-  const note = impactNote(pullRequest.body) ?? (title
-    ? `A new change landed in ${repo.name}: “${title}”.`
-    : `A new change landed in ${repo.name}. Follow the link to see what it makes possible.`);
+  const note = impactNote(pullRequest.body) ?? (title ? cleanPullRequestTitle(title) : "");
   return {
     repository: repo.id,
     name: repo.name,
@@ -345,7 +351,7 @@ export class ActivityFeed {
 
   async publish({ delivery, repository, name, content }, metadata) {
     const { threadName, message: payload } = metadata
-      ? publicPresentation(name, content, metadata.stargazers_count)
+      ? publicPresentation(name, content)
       : { threadName: name, message: { content } };
     const webhook = new URL(this.webhook);
     if (webhook.origin !== "https://discord.com" ||

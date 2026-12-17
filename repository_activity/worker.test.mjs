@@ -108,14 +108,14 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   await fire();
   assert.equal(messages.length, 1);
   assert.equal(messages[0].thread_name, "📦 example");
-  assert.equal(messages[0].embeds[0].title, "📦 example · PR #42 merged");
-  assert.equal(messages[0].embeds[0].description, note);
-  assert.equal(messages[0].embeds[0].footer.text, "⭐ 1 GitHub star");
+  assert.equal(messages[0].embeds[0].title, note);
+  assert.equal(messages[0].embeds[0].description, undefined);
+  assert.equal(messages[0].embeds[0].footer, undefined);
   assert.deepEqual(messages[0].allowed_mentions, { parse: [] });
 
   const second = { ...publicRepo, id: 11, name: "second" };
   const secondId = randomUUID();
-  assert.equal((await deliver(second, { id: secondId, title: "Improve setup", markdown: "" })).status, 202);
+  assert.equal((await deliver(second, { id: secondId, title: "fix(setup): improve setup", markdown: "" })).status, 202);
   assert.equal((await deliver(second, { number: 43, title: "Simplify setup", markdown: "" })).status, 202);
   assert.equal((await deliver(second, { id: secondId })).status, 204);
   assert.equal(messages.length, 1);
@@ -127,13 +127,13 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   rejectDiscord = false;
   await fire();
   assert.equal(messages.length, 2);
-  assert.match(messages[1].embeds[0].description, /Simplify setup/);
+  assert.match(messages[1].embeds[0].title, /Simplify setup/);
   assert.match(messages[1].embeds[0].url, /pull\/43$/);
   assert.equal(messages[1].embeds[0].footer, undefined);
   assert.equal(messages[1].thread_name, "📦 second");
   await fire();
   assert.equal(messages.length, 3);
-  assert.match(messages[2].embeds[0].description, /Improve setup/);
+  assert.match(messages[2].embeds[0].title, /^Improve setup$/);
   assert.match(messages[2].embeds[0].url, /pull\/42$/);
   assert.equal(messages[2].url.searchParams.get("thread_id"), "102");
 
@@ -177,6 +177,17 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.match(messages[5].content, /combinations easier to try/);
   assert.equal(messages[5].url.searchParams.get("thread_id"), "105");
   assert.equal((await deliver(privateRepo, clueOptions)).status, 204);
+
+  const longerNote = "Modders can now move a room into another kit without rebuilding its collision layout. That keeps the pieces that make a room playable together while they iterate.";
+  assert.equal((await deliver(publicRepo, { number: 51, markdown: `## Discord update\n${longerNote}` })).status, 202);
+  await fire();
+  assert.deepEqual(messages.at(-1).embeds[0], {
+    color: 0x5575B7,
+    description: longerNote + "\n\n[View PR #51 on GitHub](https://github.com/kolto-labs/example/pull/51)",
+  });
+  assert.equal((await deliver(publicRepo, { number: 52, title: "@everyone", markdown: "" })).status, 202);
+  await fire();
+  assert.equal(messages.at(-1).embeds[0].title, "View PR #52 on GitHub");
 });
 
 test("reconciles an existing project title as the bot and leaves foreign and private threads alone", async t => {
