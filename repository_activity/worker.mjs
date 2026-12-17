@@ -7,6 +7,21 @@ const completedDeliveryLifetime = 7 * 24 * 60 * 60 * 1000;
 const maximumPayloadSize = 25 * 1024 * 1024;
 const hour = 60 * 60 * 1000;
 const bridgePrefix = "conversation:";
+function gitHubRetry(response, message) {
+  const error = new Error(`${message} returned HTTP ${response.status}`);
+  const reset = Number(response.headers.get("x-ratelimit-reset"));
+  const retryAfter = response.headers.get("retry-after");
+  if (response.status === 429 || (response.status === 403 &&
+      (response.headers.get("x-ratelimit-remaining") === "0" || retryAfter))) {
+    const retrySeconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : 0;
+    const resetDelay = response.headers.get("x-ratelimit-remaining") === "0" && reset > 0
+      ? reset * 1000 - Date.now() : 0;
+    error.retryDelay = Math.min(2 * hour, Math.max(30000, resetDelay + 5000, retrySeconds * 1000));
+    error.message += ` (rate limited, retry in ${Math.ceil(error.retryDelay / 1000)}s)`;
+  }
+  return error;
+}
+
 function conversationCatalog(env) {
   const destinations = JSON.parse(env.CONVERSATION_DESTINATIONS ?? "{}");
   return projectCatalog.map(project => {
@@ -299,7 +314,7 @@ export class ActivityFeed {
       signal: AbortSignal.timeout(5000),
     });
     if ([301, 302, 404, 410, 451].includes(response.status)) return null;
-    if (!response.ok) throw new Error(`Public visibility check returned HTTP ${response.status}`);
+    if (!response.ok) throw gitHubRetry(response, "Public visibility check");
     const repository = await response.json();
     return repository.id === update.repository && repository.private === false &&
       repository.visibility === "public" && repository.owner?.login?.toLowerCase() === this.org &&
@@ -365,7 +380,7 @@ export class ActivityFeed {
           if (clue) this.sql.exec("UPDATE pending_clue SET ready_at = ? WHERE singleton = 1", now + hour);
           else {
             const retryDelay = error instanceof Error && error.message === "GitHub roadmap revision is behind the event"
-              ? 30000 : hour;
+              ? 30000 : error?.retryDelay ?? hour;
             this.sql.exec("UPDATE public_queue SET ready_at = ? WHERE delivery = ?", now + retryDelay, entry.delivery);
           }
         }
@@ -545,7 +560,7 @@ export class ActivityFeed {
       signal: AbortSignal.timeout(5000),
     });
     if (response.status === 404 || response.status === 410) { clear(); return success(); }
-    if (!response.ok) return new Response(null, { status: 502 });
+    if (!response.ok) throw gitHubRetry(response, "Roadmap source read");
     const issue = await response.json();
     if (match[2] && !(Date.parse(issue.updated_at) >= Number(match[2]))) {
       throw new Error("GitHub roadmap revision is behind the event");
