@@ -256,9 +256,14 @@ test("publishes the complete roadmap and updates the same message only when cont
     if (String(url).startsWith("https://api.github.com/")) {
       return Response.json({ number: 40, state, body, labels: [{ name: "roadmap-announce" }] });
     }
+    if (String(url).startsWith("https://cdn.discordapp.com/")) return new Response(outgoing.at(-1).body);
+    const attachment = { filename: "modsync-roadmap.md", url: "https://cdn.discordapp.com/attachments/222/444/modsync-roadmap.md" };
+    if (!init.method) return Response.json({
+      id: "333", content: outgoing.at(-1).payload.content, attachments: [attachment],
+    });
     const payload = JSON.parse(init.body.get("payload_json"));
     outgoing.push({ url: String(url), method: init.method, payload, body: await init.body.get("files[0]").text() });
-    return Response.json({ id: "333", channel_id: "222", attachments: [{ filename: "modsync-roadmap.md" }] });
+    return Response.json({ id: "333", channel_id: "222", attachments: [attachment] });
   });
   const feed = new ActivityFeed({ storage }, {
     GITHUB_ORG: "kolto-labs", DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/test",

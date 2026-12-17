@@ -406,7 +406,26 @@ export class ActivityFeed {
         repository, issueNumber, message.channel_id, message.id, digest);
       clear();
     });
-    console.info("Roadmap published", { repository, issue: issueNumber, message: message.id, channel: message.channel_id, digest });
+    const receipt = { repository, issue: issueNumber, message: message.id, channel: message.channel_id, digest };
+    try {
+      if (!previous) webhook.pathname += `/messages/${message.id}`;
+      webhook.searchParams.delete("wait");
+      webhook.searchParams.set("thread_id", message.channel_id);
+      const readback = await fetch(webhook, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+      if (!readback.ok) throw new Error("Discord message receipt unavailable");
+      const saved = await readback.json();
+      const attachment = saved.attachments?.find(file => file.filename === "modsync-roadmap.md");
+      const url = new URL(attachment?.url);
+      if (saved.id !== message.id || !saved.content?.includes(source) ||
+          url.origin !== "https://cdn.discordapp.com" || !url.pathname.startsWith("/attachments/")) {
+        throw new Error("Discord message receipt does not match the roadmap");
+      }
+      const file = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+      if (!file.ok || await file.text() !== issue.body) throw new Error("Discord attachment differs from the GitHub source");
+      console.info("Verified roadmap attachment", receipt);
+    } catch {
+      console.warn("Roadmap published without attachment readback", receipt);
+    }
     return success();
   }
 

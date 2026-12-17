@@ -47,3 +47,9 @@ a plan is needed before coding starts. Label the resulting roadmap issue
 and fixed wording to the existing project thread. Issue edits and progress
 updates do not send announcements. Keep the issue current in GitHub and link
 implementation PRs there.
+
+An issue labeled `roadmap-announce` is mirrored as a complete Markdown
+attachment. Edits fetch the current issue, compare its content hash and
+update the same Discord message. An unchanged redelivery sends no extra
+message. The public relay logs the message and channel IDs and content hash
+after publishing, and independently compares the saved attachment with GitHub.
