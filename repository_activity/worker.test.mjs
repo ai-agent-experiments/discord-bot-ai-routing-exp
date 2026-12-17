@@ -11,15 +11,22 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   const threeDays = 3 * 24 * 60 * 60 * 1000;
   t.mock.method(Date, "now", () => now);
   let rejectDiscord = false;
+  let githubReset = 0;
   const publicIds = { example: 10, second: 11, "example-renamed": 10 };
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(init.redirect, "manual");
     if (new URL(url).hostname === "api.github.com") {
+      if (githubReset) {
+        return new Response(null, { status: 403, headers: {
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(githubReset),
+        } });
+      }
       const id = publicIds[new URL(url).pathname.split("/").at(-1)];
       return id ? Response.json({ id, stargazers_count: id === 10 ? 1 : 0, visibility: "public", private: false, owner: { login: "kolto-labs" } }) :
         new Response(null, { status: 404 });
     }
-    if (rejectDiscord) return new Response(null, { status: 429 });
+    if (rejectDiscord) return Response.json({ retry_after: 2.25 }, { status: 429 });
     messages.push({ url: new URL(url), ...JSON.parse(init.body) });
     return Response.json({ channel_id: String(100 + messages.length) });
   });
@@ -115,7 +122,8 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   rejectDiscord = true;
   await fire();
   assert.equal(messages.length, 1);
-  assert.ok(alarmTime < now + 60 * 60 * 1000);
+  assert.equal(feed.sql.exec("SELECT ready_at FROM public_queue WHERE delivery = ?",
+    secondId).toArray()[0].ready_at, now + 2250);
   rejectDiscord = false;
   await fire();
   assert.equal(messages.length, 2);
@@ -135,6 +143,11 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(messages.length, 3);
   const renamed = { ...publicRepo, name: "example-renamed" };
   assert.equal((await deliver(renamed)).status, 202);
+  githubReset = Math.ceil((now + 45000) / 1000);
+  await fire();
+  assert.equal(messages.length, 3);
+  assert.equal(alarmTime, githubReset * 1000 + 5000);
+  githubReset = 0;
   await fire();
   assert.equal(messages[3].url.searchParams.get("thread_id"), "101");
 
@@ -149,7 +162,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(messages.length, 4);
   rejectDiscord = true;
   await fire();
-  assert.ok(alarmTime > now);
+  assert.equal(alarmTime, now + 2250);
   rejectDiscord = false;
   await fire();
   assert.equal(messages.length, 5);

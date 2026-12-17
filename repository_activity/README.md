@@ -22,7 +22,7 @@ The relay publishes each reviewed clue once and queues one private update at a t
 4. Create an incoming webhook for the Kolto Labs repository-activity forum. Store its URL as the Worker’s `DISCORD_WEBHOOK_URL`. Keep both secrets out of logs and source.
 5. Verify a GitHub ping returns 204, enable the organization hook, and verify delivery to Discord. A GitHub ping checks signing and routing without producing a Discord message. Confirm a post separately and check GitHub's delivery record.
 
-The Worker returns HTTP 202 when it durably queues an eligible merge. The alarm retries transient GitHub or Discord errors after an hour. GitHub supports manual redelivery for ingestion failures. The Worker keeps delivery IDs for deduplication and forum post IDs for reuse.
+The Worker returns HTTP 202 when it durably queues an eligible merge. For rate limits, the alarm uses the retry time from GitHub or Discord. Other transient errors retry after an hour. GitHub supports manual redelivery for ingestion failures. The Worker keeps delivery IDs for deduplication and forum post IDs for reuse.
 
 ## Automated title updates
 

@@ -44,6 +44,27 @@ const workshopClues = {
 
 const privateActivity = "Behind the scenes, another piece of the workshop is taking shape. We’ll share what it makes possible when there’s something ready to show.";
 
+function retryDelay(response, service, now) {
+  const exhausted = service === "GitHub" && response.headers.get("x-ratelimit-remaining") === "0";
+  const retryAfter = response.headers.get("retry-after");
+  if (response.status !== 429 && !(service === "GitHub" && response.status === 403 &&
+      (exhausted || retryAfter !== null))) return hour;
+
+  const wait = retryAfter === null ? 0 : Number(retryAfter) * 1000;
+  const dateWait = retryAfter !== null && !Number.isFinite(wait) ? Date.parse(retryAfter) - now : 0;
+  const reset = exhausted ? Number(response.headers.get("x-ratelimit-reset")) * 1000 - now : 0;
+  const suppliedDelay = Math.max(0, ...[wait, dateWait, reset].filter(Number.isFinite));
+  if (!suppliedDelay) return 60000;
+  return Math.ceil(Math.max(1000, suppliedDelay) + (service === "GitHub" ? 5000 : 0));
+}
+
+class DeliveryError extends Error {
+  constructor(message, delay = hour) {
+    super(message);
+    this.delay = delay;
+  }
+}
+
 async function verifiedSignature(secret, signature, body) {
   if (!/^sha256=[0-9a-f]{64}$/.test(signature ?? "")) return false;
   const digest = Uint8Array.from(signature.slice(7).match(/../g), byte => parseInt(byte, 16));
@@ -245,7 +266,12 @@ export class ActivityFeed {
       signal: AbortSignal.timeout(5000),
     });
     if ([301, 302, 404, 410, 451].includes(response.status)) return null;
-    if (!response.ok) throw new Error(`Public visibility check returned HTTP ${response.status}`);
+    if (!response.ok) {
+      throw new DeliveryError(
+        `Public visibility check returned HTTP ${response.status}`,
+        retryDelay(response, "GitHub", Date.now()),
+      );
+    }
     const repository = await response.json();
     return repository.id === update.repository && repository.private === false &&
       repository.visibility === "public" && repository.owner?.login?.toLowerCase() === this.org &&
@@ -308,8 +334,9 @@ export class ActivityFeed {
           }
         } catch (error) {
           console.warn("Retrying queued activity:", error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, "[redacted]").slice(0, 160) : "unknown");
-          if (clue) this.sql.exec("UPDATE pending_clue SET ready_at = ? WHERE singleton = 1", now + hour);
-          else this.sql.exec("UPDATE public_queue SET ready_at = ? WHERE delivery = ?", now + hour, entry.delivery);
+          const readyAt = Date.now() + (error instanceof DeliveryError ? error.delay : hour);
+          if (clue) this.sql.exec("UPDATE pending_clue SET ready_at = ? WHERE singleton = 1", readyAt);
+          else this.sql.exec("UPDATE public_queue SET ready_at = ? WHERE delivery = ?", readyAt, entry.delivery);
         }
       }
       await this.schedule();
@@ -350,7 +377,15 @@ export class ActivityFeed {
         this.sql.exec("DELETE FROM threads WHERE repository = ?", repository);
       }
       console.warn(`Discord webhook returned HTTP ${result.status}${code}`);
-      return new Response(`Discord webhook returned HTTP ${result.status}${code}`, { status: 502 });
+      if (result.status === 429 && !result.headers.has("retry-after") &&
+          typeof failure?.retry_after === "number" && Number.isFinite(failure.retry_after) &&
+          failure.retry_after >= 0) {
+        throw new DeliveryError("Discord rate limited the update", Math.max(1000, Math.ceil(failure.retry_after * 1000)));
+      }
+      throw new DeliveryError(
+        `Discord webhook returned HTTP ${result.status}${code}`,
+        retryDelay(result, "Discord", Date.now()),
+      );
     }
     const message = await result.json();
     if (!thread && !/^\d+$/.test(message.channel_id ?? "")) {
