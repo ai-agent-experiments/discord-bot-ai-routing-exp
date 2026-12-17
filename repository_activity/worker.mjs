@@ -71,6 +71,26 @@ function publicTitle(title) {
 
 function eventUpdate(body, event, org) {
   const repo = body.repository;
+  if (event === "issues") {
+    const issue = body.issue;
+    const label = body.label?.name;
+    if (repo?.owner?.login?.toLowerCase() !== org || repo.private !== false ||
+        repo.visibility !== "public" || !Number.isSafeInteger(repo.id) || repo.id < 1 ||
+        !/^[\w-][\w.-]{0,99}$/.test(repo.name ?? "") ||
+        body.action !== "labeled" || issue?.state !== "open" || issue.pull_request ||
+        !Number.isSafeInteger(issue.number) || issue.number < 1 ||
+        (label !== "roadmap-request" && label !== "roadmap-announce")) return;
+    const message = label === "roadmap-request"
+      ? "A roadmap is requested before implementation begins."
+      : "The project roadmap is available.";
+    return {
+      repository: repo.id,
+      name: repo.name,
+      key: `roadmap:${repo.id}:${issue.number}:${label}`,
+      content: `${message} <https://github.com/${org}/${repo.name}/issues/${issue.number}>`,
+    };
+  }
+
   const pullRequest = body.pull_request;
   if (repo?.owner?.login?.toLowerCase() !== org || event !== "pull_request" ||
       body.action !== "closed" || pullRequest?.merged !== true) return;
@@ -137,7 +157,7 @@ export default {
     if (!env.DISCORD_WEBHOOK_URL) return new Response(null, { status: 503 });
     return env.FEED.getByName("kolto-labs").fetch("https://repository.internal/", {
       method: "POST",
-      body: JSON.stringify({ delivery, ...update }),
+      body: JSON.stringify({ ...update, delivery: update.key ?? delivery }),
     });
   },
 };

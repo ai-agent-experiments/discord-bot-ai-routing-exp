@@ -37,3 +37,13 @@ The reconciliation checks current repository visibility and verifies each
 thread's ID, type and parent forum before changing a title. Private notes and
 threads outside the configured forum are skipped. An unavailable bot credential
 leaves posting available while title reconciliation is disabled.
+
+## Roadmap notices
+
+Subscribe the organization hook to `issues` alongside `pull_request`.
+On a public repository, label an open planning issue `roadmap-request` when
+a plan is needed before coding starts. Label the resulting roadmap issue
+`roadmap-announce` when it is ready to share. The relay sends the issue link
+and fixed wording to the existing project thread. Issue edits and progress
+updates do not send announcements. Keep the issue current in GitHub and link
+implementation PRs there.

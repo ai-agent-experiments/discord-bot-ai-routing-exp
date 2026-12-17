@@ -65,6 +65,8 @@ test("queues each public merge, reuses repository threads, and keeps private upd
     action = "closed", markdown = `## Discord update\n${note}`, label, title, number = 42, merged = true } = {}) {
     const body = JSON.stringify({
       repository: repo, action, number,
+      label: label ? { name: label } : undefined,
+      issue: { number, state: "open", title, body: markdown },
       pull_request: { merged, base: { ref: "main" }, labels: label ? [{ name: label }] : [], title, body: markdown },
       release: { draft: false, prerelease: false, tag_name: "v1.0.0", body: markdown },
     });
@@ -201,4 +203,42 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
   assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 3, failed: 0 });
   assert.equal(calls.filter(([, method]) => method === "PATCH").length, 1);
   assert.ok(!calls.some(([url]) => url.endsWith("/100") || url.endsWith("/103")));
+});
+
+test("signed roadmap notices are opt-in, public, and use stable issue keys", async () => {
+  const queue = [];
+  const env = {
+    GITHUB_ORG: "kolto-labs",
+    GITHUB_WEBHOOK_SECRET: "local-test",
+    DISCORD_WEBHOOK_URL: "configured",
+    FEED: { getByName: () => ({ fetch: async (_url, init) => {
+      queue.push(JSON.parse(init.body));
+      return new Response(null, { status: 202 });
+    } }) },
+  };
+  const repo = { id: 10, name: "ModSync.rs", private: false, visibility: "public", owner: { login: "kolto-labs" } };
+  const issue = { number: 40, state: "open", title: "@everyone", body: "Untrusted comment" };
+  async function deliver(repository, name, action = "labeled") {
+    const body = JSON.stringify({ repository, issue, action, label: { name } });
+    return worker.fetch(new Request("https://relay.example/github", {
+      method: "POST",
+      headers: {
+        "x-github-event": "issues",
+        "x-github-delivery": randomUUID(),
+        "x-hub-signature-256": "sha256=" + createHmac("sha256", env.GITHUB_WEBHOOK_SECRET).update(body).digest("hex"),
+      },
+      body,
+    }), env);
+  }
+  assert.equal((await deliver(repo, "roadmap-announce", "edited")).status, 204);
+  assert.equal((await deliver(repo, "bug")).status, 204);
+  assert.equal((await deliver({ ...repo, private: true, visibility: "private" }, "roadmap-request")).status, 204);
+  assert.equal((await deliver(repo, "roadmap-announce")).status, 202);
+  assert.equal((await deliver(repo, "roadmap-announce")).status, 202);
+  assert.equal((await deliver(repo, "roadmap-request")).status, 202);
+  assert.equal(queue.length, 3);
+  assert.equal(queue[0].delivery, queue[1].delivery);
+  assert.notEqual(queue[0].delivery, queue[2].delivery);
+  assert.equal(queue[0].content, "The project roadmap is available. <https://github.com/kolto-labs/ModSync.rs/issues/40>");
+  assert.match(queue[2].content, /requested before implementation/);
 });
