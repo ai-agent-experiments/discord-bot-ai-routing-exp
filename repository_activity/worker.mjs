@@ -1,8 +1,19 @@
+import { discordReplyRequest } from "./discord_reply.mjs";
+import { projectCatalog, publicForum, routeDiscordReply, routeGitHubComment, routeItem, shouldDeliver } from "./conversation_routes.mjs";
+
 const encoder = new TextEncoder();
 const success = () => new Response(null, { status: 204 });
 const completedDeliveryLifetime = 7 * 24 * 60 * 60 * 1000;
 const maximumPayloadSize = 25 * 1024 * 1024;
 const hour = 60 * 60 * 1000;
+const bridgePrefix = "conversation:";
+function conversationCatalog(env) {
+  const destinations = JSON.parse(env.CONVERSATION_DESTINATIONS ?? "{}");
+  return projectCatalog.map(project => {
+    const target = destinations[project.key];
+    return { ...project, guild: target?.guild, forums: target?.forums, engineering: target?.engineering, since: target?.since };
+  });
+}
 const privateCooldown = 48 * hour;
 const workshop = { repository: 0, name: "Workshop notes" };
 
@@ -128,8 +139,9 @@ export default {
     if (!response.ok) throw new Error("Repository thread title reconciliation failed");
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, context) {
     const path = new URL(request.url).pathname;
+    if (request.method === "POST" && path === "/discord/interactions") return discordReplyRequest(request, env, context);
     if (request.method === "GET" && path === "/") return new Response("Kolto Labs GitHub relay");
     if (request.method !== "POST" || path !== "/github") return new Response(null, { status: 404 });
     if (!env.GITHUB_WEBHOOK_SECRET) {
@@ -154,9 +166,15 @@ export default {
       return new Response(null, { status: 400 });
     }
     if (!payload || typeof payload !== "object") return new Response(null, { status: 400 });
-    const update = eventUpdate(payload, event, env.GITHUB_ORG);
+    const comment = env.CONVERSATION_DESTINATIONS && env.DISCORD_BOT_TOKEN
+      ? routeGitHubComment(conversationCatalog(env), event, payload) : undefined;
+    const update = comment ? {
+      repository: comment.repository,
+      name: comment.slug.split("/")[1],
+      content: bridgePrefix + JSON.stringify(comment),
+    } : eventUpdate(payload, event, env.GITHUB_ORG);
     if (!update) return success();
-    if (!env.DISCORD_WEBHOOK_URL) return new Response(null, { status: 503 });
+    if (!comment && !env.DISCORD_WEBHOOK_URL) return new Response(null, { status: 503 });
     return env.FEED.getByName("kolto-labs").fetch("https://repository.internal/", {
       method: "POST",
       body: JSON.stringify({ ...update, delivery: update.key ?? delivery }),
@@ -172,10 +190,17 @@ export class ActivityFeed {
     this.webhook = env.DISCORD_WEBHOOK_URL;
     this.org = env.GITHUB_ORG;
     this.botToken = env.DISCORD_BOT_TOKEN;
+    this.githubBridgeToken = env.GITHUB_BRIDGE_TOKEN;
     this.forum = env.DISCORD_ACTIVITY_FORUM;
+    this.catalog = conversationCatalog(env);
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS conversation_threads (
+      key TEXT PRIMARY KEY, forum TEXT NOT NULL, thread TEXT NOT NULL UNIQUE)`);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS discord_replies (key TEXT PRIMARY KEY, url TEXT)");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS conversation_comments (
+      key TEXT PRIMARY KEY, message TEXT, revision INTEGER NOT NULL, deleted INTEGER NOT NULL)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS roadmap_messages (
       repository INTEGER NOT NULL, issue INTEGER NOT NULL, channel TEXT NOT NULL,
       message TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(repository, issue))`);
@@ -198,6 +223,9 @@ export class ActivityFeed {
       return Response.json(result, { status: result.failed ? 502 : 200 });
     }
     const update = await request.json();
+    if (request.method === "POST" && new URL(request.url).pathname === "/discord-reply") {
+      return this.serialize(() => this.sendDiscordReply(update));
+    }
     try {
       return await this.serialize(() => this.accept(update));
     } catch (error) {
@@ -339,7 +367,164 @@ export class ActivityFeed {
     });
   }
 
+  async sendDiscordReply(command) {
+    const link = this.sql.exec("SELECT * FROM conversation_threads WHERE thread = ?", command.thread?.id ?? "").toArray()[0];
+    const match = /^(\d+):(issue|pr):(\d+)$/.exec(link?.key ?? "");
+    if (!match || !this.botToken || !this.githubBridgeToken) return new Response(null, { status: 403 });
+    const project = this.catalog.find(entry => entry.repository === Number(match[1]));
+    if (!project) return new Response(null, { status: 403 });
+    const [, , kind, number] = match;
+    const repository = await this.publicRepository({ repository: project.repository });
+    if (!repository) return new Response(null, { status: 403 });
+    const issueUrl = `https://api.github.com/repos/${project.slug}/issues/${number}`;
+    const headers = { accept: "application/vnd.github+json", "user-agent": "Kolto Labs conversation relay" };
+    const read = options => ({ ...options, redirect: "manual", signal: AbortSignal.timeout(5000) });
+    const issueResponse = await fetch(issueUrl, read({ headers }));
+    if (!issueResponse.ok) return new Response(null, { status: 403 });
+    const issue = await issueResponse.json();
+    const route = routeItem(this.catalog, repository, issue, kind);
+    if (route?.key !== link.key || route.forum !== link.forum ||
+        issue.state !== "open" || !issue.labels?.some(label => label.name === "discord-sync")) {
+      return new Response(null, { status: 403 });
+    }
+
+    // Check the mapped thread and source message again before crossing the service boundary.
+    const discordHeaders = { authorization: `Bot ${this.botToken}` };
+    const threadResponse = await fetch(`https://discord.com/api/v10/channels/${link.thread}`, read({ headers: discordHeaders }));
+    if (!threadResponse.ok) return new Response(null, { status: 403 });
+    const thread = await threadResponse.json();
+    const [forumResponse, rolesResponse] = await Promise.all([
+      fetch(`https://discord.com/api/v10/channels/${route.forum}`, read({ headers: discordHeaders })),
+      fetch(`https://discord.com/api/v10/guilds/${route.guild}/roles`, read({ headers: discordHeaders })),
+    ]);
+    if (!forumResponse.ok || !rolesResponse.ok ||
+        !publicForum(route, await forumResponse.json(), (await rolesResponse.json()).find(role => role.id === route.guild))) {
+      return new Response(null, { status: 403 });
+    }
+    const messageResponse = await fetch(`https://discord.com/api/v10/channels/${link.thread}/messages/${command.id}`,
+      read({ headers: discordHeaders }));
+    // Discord can redact message content without the privileged intent. The signed
+    // interaction remains the source of text, and this read confirms the author and ID.
+    if (!messageResponse.ok) return new Response(null, { status: 403 });
+    const message = await messageResponse.json();
+    if (message.id !== command.id || message.author?.id !== command.user.id || message.webhook_id ||
+        message.channel_id !== link.thread) return new Response(null, { status: 403 });
+    const reply = routeDiscordReply({ ...route, thread: link.thread }, { ...command, thread });
+    if (!reply) return new Response(null, { status: 403 });
+
+    const previous = this.sql.exec("SELECT url FROM discord_replies WHERE key = ?", reply.idempotencyKey).toArray()[0];
+    if (previous) return previous.url ? Response.json({ url: previous.url }) : new Response(null, { status: 409 });
+    // Record the reservation before posting. An ambiguous response is reconciled by
+    // inspecting the marker in GitHub, rather than blindly posting a second comment.
+    this.sql.exec("INSERT INTO discord_replies VALUES (?, NULL)", reply.idempotencyKey);
+    const response = await fetch(issueUrl + "/comments", read({
+      method: "POST", headers: { ...headers, authorization: `Bearer ${this.githubBridgeToken}`,
+        "content-type": "application/json" }, body: JSON.stringify({ body: reply.commentBody }),
+    }));
+    if (!response.ok) {
+      if ([401, 403, 404, 422, 429].includes(response.status)) {
+        this.sql.exec("DELETE FROM discord_replies WHERE key = ?", reply.idempotencyKey);
+      }
+      return new Response(null, { status: 502 });
+    }
+    const posted = await response.json();
+    if (typeof posted.html_url !== "string") return new Response(null, { status: 502 });
+    this.sql.exec("UPDATE discord_replies SET url = ? WHERE key = ?", posted.html_url, reply.idempotencyKey);
+    return Response.json({ url: posted.html_url });
+  }
+
+  async publishConversation(entry, repository) {
+    const event = JSON.parse(entry.content.slice(bridgePrefix.length));
+    const clear = () => {
+      this.sql.exec("DELETE FROM public_queue WHERE delivery = ?", entry.delivery);
+      return success();
+    };
+    const record = this.sql.exec("SELECT * FROM conversation_comments WHERE key = ?", event.eventKey).toArray()[0];
+    if (!shouldDeliver(record, event) || !this.botToken || event.kind === "discussion") return clear();
+    const readGitHub = async suffix => {
+      const response = await fetch(`https://api.github.com/repos/${event.slug}/${suffix}`, {
+        headers: { accept: "application/vnd.github+json", "user-agent": "Kolto Labs conversation relay" },
+        redirect: "manual", signal: AbortSignal.timeout(5000),
+      });
+      if ([301, 302, 404, 410, 451].includes(response.status)) return;
+      if (!response.ok) throw new Error(`GitHub conversation read returned ${response.status}`);
+      return response.json();
+    };
+    const item = await readGitHub(`issues/${event.number}`);
+    const route = routeItem(this.catalog, repository, item, event.kind);
+    if (!route || route.key !== event.key || route.forum !== event.forum ||
+        !item.labels?.some(label => label.name === "discord-sync")) return clear();
+
+    const discord = async (path, method = "GET", payload) => {
+      const response = await fetch(`https://discord.com/api/v10/${path}`, {
+        method, headers: { authorization: `Bot ${this.botToken}`, "content-type": "application/json" },
+        body: payload && JSON.stringify(payload), redirect: "manual", signal: AbortSignal.timeout(10000),
+      });
+      if (method === "DELETE" && response.status === 404) return;
+      if (!response.ok) throw new Error(`Discord conversation API returned ${response.status}`);
+      if (response.status !== 204) return response.json();
+    };
+    const [forum, roles] = await Promise.all([
+      discord(`channels/${route.forum}`), discord(`guilds/${route.guild}/roles`),
+    ]);
+    if (!publicForum(route, forum, roles.find(role => role.id === route.guild))) return clear();
+    let link = this.sql.exec("SELECT * FROM conversation_threads WHERE key = ?", event.key).toArray()[0];
+    if (link) {
+      const thread = await discord(`channels/${link.thread}`);
+      if (thread.guild_id !== route.guild || thread.parent_id !== route.forum || thread.type !== 11) return clear();
+    }
+    if (event.operation === "delete") {
+      if (link && record?.message) await discord(`channels/${link.thread}/messages/${record.message}`, "DELETE");
+      this.sql.exec("INSERT OR REPLACE INTO conversation_comments VALUES (?, ?, ?, 1)",
+        event.eventKey, null, event.revision);
+      return clear();
+    }
+
+    const prefix = event.surface === "review" ? "pulls" : "issues";
+    const comment = await readGitHub(`${prefix}/comments/${event.comment}`);
+    const expectedParent = `https://api.github.com/repos/${event.slug}/${prefix}/${event.number}`;
+    const actualParent = event.surface === "review" ? comment?.pull_request_url : comment?.issue_url;
+    if (!comment || actualParent?.toLowerCase() !== expectedParent.toLowerCase() ||
+        comment.id !== event.comment || comment.user?.type !== "User" ||
+        comment.performed_via_github_app || typeof comment.body !== "string" ||
+        /<!--\s*kolto-relay:/i.test(comment.body) || comment.user.login !== event.author) return clear();
+    const revision = Date.parse(comment.updated_at ?? comment.created_at);
+    if (!Number.isFinite(revision) || !shouldDeliver(record, { operation: "upsert", revision })) return clear();
+
+    if (!link) {
+      const title = publicTitle(item.title) || "GitHub conversation";
+      const source = `https://github.com/${route.slug}/${route.kind === "pr" ? "pull" : "issues"}/${route.number}`;
+      const thread = await discord(`channels/${route.forum}/threads`, "POST", {
+        name: `#${route.number} ${title}`.slice(0, 100),
+        message: { content: `GitHub conversation: <${source}>`, allowed_mentions: { parse: [] } },
+      });
+      if (!/^\d+$/.test(thread?.id ?? "") || thread.parent_id !== route.forum) return clear();
+      this.sql.exec("INSERT INTO conversation_threads VALUES (?, ?, ?)", event.key, route.forum, thread.id);
+      link = { thread: thread.id };
+    }
+
+    const anchor = event.surface === "review" ? "discussion_r" : "issuecomment-";
+    const linkType = route.kind === "pr" ? "pull" : "issues";
+    const source = `https://github.com/${route.slug}/${linkType}/${route.number}#${anchor}${event.comment}`;
+    // Prevent unsolicited embeds, Discord mentions, and markdown spoofing of attribution.
+    const quote = comment.body.trim().replace(/@/g, "＠").slice(0, 1600).split("\n").map(line => "> " + line).join("\n").slice(0, 1650);
+    const payload = { content: `GitHub reply by **${event.author}** · <${source}>\n${quote}`,
+      allowed_mentions: { parse: [] }, flags: 4,
+      ...(!record?.message && { nonce: String(event.comment), enforce_nonce: true }) };
+    const messages = `channels/${link.thread}/messages`;
+    const message = record?.message
+      ? await discord(`${messages}/${record.message}`, "PATCH", payload)
+      : await discord(messages, "POST", payload);
+    if (!/^\d+$/.test(message?.id ?? "")) throw new Error("Missing conversation message receipt");
+    this.sql.exec("INSERT OR REPLACE INTO conversation_comments VALUES (?, ?, ?, 0)",
+      event.eventKey, message.id, revision);
+    return clear();
+  }
+
   async publishUpdate(entry, metadata) {
+    if (metadata && entry.content.startsWith(bridgePrefix)) {
+      return this.publishConversation(entry, metadata);
+    }
     const match = /^The project roadmap is available\. <https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/(\d+)>$/.exec(entry.content);
     if (!metadata || !match) return this.publish(entry, metadata);
     const issueNumber = Number(match[1]);

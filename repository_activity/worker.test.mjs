@@ -290,3 +290,56 @@ test("publishes the complete roadmap and updates the same message only when cont
   assert.equal((await run("closed")).status, 204);
   assert.equal(outgoing.length, 2);
 });
+
+test("opted-in GitHub replies reuse one thread and reconcile edits and deletions", async t => {
+  const db = new DatabaseSync(":memory:");
+  const storage = {
+    sql: { exec(sql, ...args) { const rows = db.prepare(sql).all(...args); return { toArray: () => rows }; } },
+    transactionSync: run => run(),
+  };
+  const guild = "1555565744207696038", forum = "1583000000000000001", thread = "1583000000000000002";
+  const repository = { id: 1486314273, full_name: "kolto-labs/ModSync.rs", name: "ModSync.rs",
+    private: false, visibility: "public" };
+  const slug = repository.full_name;
+  const before = "2026-12-17T00:00:00Z", after = "2026-12-17T00:00:01Z";
+  const feed = new ActivityFeed({ storage }, {
+    GITHUB_ORG: "kolto-labs", DISCORD_BOT_TOKEN: "fixture",
+    CONVERSATION_DESTINATIONS: JSON.stringify({ modsync: { guild, since: before, forums: { bugs: forum } } }),
+  });
+  let revision = before;
+  let writes = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const value = String(url);
+    if (value.endsWith("/issues/50")) return Response.json({
+      number: 50, title: "Public bug", labels: [{ name: "bug" }, { name: "discord-sync" }],
+    });
+    if (value.endsWith("/issues/comments/42")) return Response.json({
+      id: 42, updated_at: revision, user: { login: "reporter", type: "User" },
+      issue_url: `https://api.github.com/repos/${slug}/issues/50`, body: "Message @everyone",
+    });
+    if (value.endsWith("/channels/" + forum)) return Response.json({ id: forum, guild_id: guild, type: 15 });
+    if (value.endsWith("/guilds/" + guild + "/roles")) return Response.json([{ id: guild, permissions: "1024" }]);
+    if (value.endsWith("/channels/" + thread)) return Response.json({ id: thread, guild_id: guild, parent_id: forum, type: 11 });
+    writes.push([init.method, value, init.body && JSON.parse(init.body)]);
+    if (value.endsWith("/threads")) return Response.json({ id: thread, parent_id: forum });
+    if (init.method === "DELETE") return new Response(null, { status: 204 });
+    return Response.json({ id: "1583000000000000003" });
+  });
+  const event = { key: `${repository.id}:issue:50`, eventKey: `${repository.id}:issue:50:conversation:42`,
+    slug, forum, kind: "issue", number: 50, surface: "conversation", author: "reporter", comment: 42 };
+  const publish = (operation, timestamp) => feed.publishUpdate({
+    repository: repository.id, delivery: randomUUID(), name: repository.name,
+    content: "conversation:" + JSON.stringify({ ...event, operation, revision: Date.parse(timestamp) }),
+  }, repository);
+  assert.equal((await publish("upsert", before)).status, 204);
+  await publish("upsert", before);
+  revision = after;
+  await publish("upsert", after);
+  await publish("delete", after);
+  await publish("upsert", after);
+  assert.deepEqual(writes.map(([method]) => method), ["POST", "POST", "PATCH", "DELETE"]);
+  assert.deepEqual(writes[1][2].allowed_mentions, { parse: [] });
+  assert.match(writes[1][2].content, /by \*\*reporter\*\*/);
+  assert.doesNotMatch(writes[1][2].content, /@everyone/);
+  assert.match(writes[2][1], /1583000000000000003$/);
+});
