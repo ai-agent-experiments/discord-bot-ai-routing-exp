@@ -252,9 +252,11 @@ test("publishes the complete roadmap and updates the same message only when cont
   const outgoing = [];
   let body = "# Plan\n\n| Step | Acceptance |\n| --- | --- |\n| Build | Verified |";
   let state = "open";
+  let updated_at = "2026-12-17T00:00:00Z";
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (String(url).startsWith("https://api.github.com/")) {
-      return Response.json({ number: 40, state, body, labels: [{ name: "roadmap-announce" }] });
+      assert.equal(init.cache, "no-store");
+      return Response.json({ number: 40, state, body, updated_at, labels: [{ name: "roadmap-announce" }] });
     }
     if (String(url).startsWith("https://cdn.discordapp.com/")) return new Response(outgoing.at(-1).body);
     const attachment = { filename: "modsync-roadmap.md", url: "https://cdn.discordapp.com/attachments/222/444/modsync-roadmap.md" };
@@ -272,8 +274,14 @@ test("publishes the complete roadmap and updates the same message only when cont
     repository: 10, name: "ModSync.rs",
     content: "The project roadmap is available. <https://github.com/kolto-labs/ModSync.rs/issues/40>",
   };
-  const run = delivery => feed.publishUpdate({ ...entry, delivery }, { name: "ModSync.rs" });
-  assert.equal((await run("first")).status, 204);
+  const run = (delivery, revision) => feed.publishUpdate({
+    ...entry, delivery, content: entry.content + (revision ? `\nrevision:${Date.parse(revision)}` : ""),
+  }, { name: "ModSync.rs" });
+  const newer = "2026-12-17T00:00:01Z";
+  await assert.rejects(run("behind", newer), /revision is behind/);
+  assert.equal(outgoing.length, 0);
+  updated_at = newer;
+  assert.equal((await run("first", newer)).status, 204);
   assert.equal((await run("duplicate")).status, 204);
   assert.equal(outgoing.length, 1);
   assert.equal(outgoing[0].body, body);

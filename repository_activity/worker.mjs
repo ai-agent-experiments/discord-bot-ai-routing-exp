@@ -96,11 +96,13 @@ function eventUpdate(body, event, org) {
     const message = label === "roadmap-request"
       ? "A roadmap is requested before implementation begins."
       : "The project roadmap is available.";
+    const expectedRevision = Date.parse(issue.updated_at);
     return {
       repository: repo.id,
       name: repo.name,
       key: label === "roadmap-request" ? `roadmap:${repo.id}:${issue.number}:${label}` : undefined,
-      content: `${message} <https://github.com/${org}/${repo.name}/issues/${issue.number}>`,
+      content: `${message} <https://github.com/${org}/${repo.name}/issues/${issue.number}>` +
+        (label === "roadmap-announce" && Number.isFinite(expectedRevision) ? `\nrevision:${expectedRevision}` : ""),
     };
   }
 
@@ -280,8 +282,9 @@ export class ActivityFeed {
     }
 
     this.storage.transactionSync(() => {
+      const ready = content.startsWith("The project roadmap is available.") ? now + 5000 : now;
       this.sql.exec("INSERT OR IGNORE INTO public_queue VALUES (?, ?, ?, ?, ?, ?)",
-        delivery, repository, name, content, now, now);
+        delivery, repository, name, content, now, ready);
       this.recordDelivery(delivery, now);
     });
     await this.schedule();
@@ -360,7 +363,11 @@ export class ActivityFeed {
         } catch (error) {
           console.warn("Retrying queued activity:", error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, "[redacted]").slice(0, 160) : "unknown");
           if (clue) this.sql.exec("UPDATE pending_clue SET ready_at = ? WHERE singleton = 1", now + hour);
-          else this.sql.exec("UPDATE public_queue SET ready_at = ? WHERE delivery = ?", now + hour, entry.delivery);
+          else {
+            const retryDelay = error instanceof Error && error.message === "GitHub roadmap revision is behind the event"
+              ? 30000 : hour;
+            this.sql.exec("UPDATE public_queue SET ready_at = ? WHERE delivery = ?", now + retryDelay, entry.delivery);
+          }
         }
       }
       await this.schedule();
@@ -525,7 +532,7 @@ export class ActivityFeed {
     if (metadata && entry.content.startsWith(bridgePrefix)) {
       return this.publishConversation(entry, metadata);
     }
-    const match = /^The project roadmap is available\. <https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/(\d+)>$/.exec(entry.content);
+    const match = /^The project roadmap is available\. <https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/(\d+)>(?:\nrevision:(\d+))?$/.exec(entry.content);
     if (!metadata || !match) return this.publish(entry, metadata);
     const issueNumber = Number(match[1]);
     const { delivery, repository, name } = entry;
@@ -534,11 +541,15 @@ export class ActivityFeed {
     const response = await fetch(`https://api.github.com/repos/${slug}/issues/${issueNumber}`, {
       headers: { accept: "application/vnd.github+json", "user-agent": "Kolto Labs activity relay" },
       redirect: "manual",
+      cache: "no-store",
       signal: AbortSignal.timeout(5000),
     });
     if (response.status === 404 || response.status === 410) { clear(); return success(); }
     if (!response.ok) return new Response(null, { status: 502 });
     const issue = await response.json();
+    if (match[2] && !(Date.parse(issue.updated_at) >= Number(match[2]))) {
+      throw new Error("GitHub roadmap revision is behind the event");
+    }
     if (issue.number !== issueNumber || issue.state !== "open" || issue.pull_request ||
         typeof issue.body !== "string" || !issue.labels?.some(label => label.name === "roadmap-announce")) {
       clear();
