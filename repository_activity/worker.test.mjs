@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import worker, { ActivityFeed } from "./worker.mjs";
+
+test("queues each public merge, reuses repository threads, and keeps private updates anonymous", async t => {
+  const messages = [];
+  let now = Date.now();
+  let alarmTime = null;
+  const threeDays = 3 * 24 * 60 * 60 * 1000;
+  t.mock.method(Date, "now", () => now);
+  let rejectDiscord = false;
+  let githubReset = 0;
+  const publicIds = { example: 10, second: 11, "example-renamed": 10 };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(init.redirect, "manual");
+    if (new URL(url).hostname === "api.github.com") {
+      if (githubReset) {
+        return new Response(null, { status: 403, headers: {
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(githubReset),
+        } });
+      }
+      const id = publicIds[new URL(url).pathname.split("/").at(-1)];
+      return id ? Response.json({ id, stargazers_count: id === 10 ? 1 : 0, visibility: "public", private: false, owner: { login: "kolto-labs" } }) :
+        new Response(null, { status: 404 });
+    }
+    if (rejectDiscord) return Response.json({ retry_after: 2.25 }, { status: 429 });
+    messages.push({ url: new URL(url), ...JSON.parse(init.body) });
+    return Response.json({ channel_id: String(100 + messages.length) });
+  });
+  const feeds = new Map();
+  const env = {
+    GITHUB_ORG: "kolto-labs",
+    GITHUB_WEBHOOK_SECRET: "local-test",
+    DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/local-test",
+    FEED: {
+      getByName(name) {
+        if (!feeds.has(name)) {
+          const db = new DatabaseSync(":memory:");
+          const storage = {
+            sql: {
+              exec(sql, ...args) {
+                const rows = db.prepare(sql).all(...args);
+                return { toArray: () => rows };
+              },
+            },
+            transactionSync(run) {
+              db.exec("BEGIN");
+              try {
+                const result = run();
+                db.exec("COMMIT");
+                return result;
+              } catch (error) {
+                db.exec("ROLLBACK");
+                throw error;
+              }
+            },
+            getAlarm: async () => alarmTime,
+            setAlarm: async time => { alarmTime = time; },
+          };
+          feeds.set(name, new ActivityFeed({ storage }, env));
+        }
+        return { fetch: (url, init) => feeds.get(name).fetch(new Request(url, init)) };
+      },
+    },
+  };
+  const publicRepo = { id: 10, name: "example", private: false, visibility: "public", owner: { login: "kolto-labs" }, default_branch: "main" };
+  const note = "A modder can now spot conflicting changes before starting a new playthrough.";
+  function deliver(repo, { id = randomUUID(), secret = env.GITHUB_WEBHOOK_SECRET, event = "pull_request",
+    action = "closed", markdown = `## Discord update\n${note}`, label, title, number = 42, merged = true } = {}) {
+    const body = JSON.stringify({
+      repository: repo, action, number,
+      pull_request: { merged, base: { ref: "main" }, labels: label ? [{ name: label }] : [], title, body: markdown },
+      release: { draft: false, prerelease: false, tag_name: "v1.0.0", body: markdown },
+    });
+    return worker.fetch(new Request("https://relay.example/github", {
+      method: "POST",
+      headers: {
+        "x-github-event": event,
+        "x-github-delivery": id,
+        "x-hub-signature-256": "sha256=" + createHmac("sha256", secret).update(body).digest("hex"),
+      },
+      body,
+    }), env);
+  }
+  assert.equal((await deliver(publicRepo, { secret: "incorrect" })).status, 401);
+  assert.equal((await deliver(publicRepo, { event: "ping" })).status, 204);
+  assert.equal((await deliver({ ...publicRepo, private: true })).status, 204);
+  assert.equal((await deliver({ ...publicRepo, visibility: "internal" })).status, 204);
+  assert.equal((await deliver({ ...publicRepo, owner: { login: "someone-else" } })).status, 204);
+  assert.equal((await deliver(publicRepo, { event: "push" })).status, 204);
+  assert.equal((await deliver(publicRepo, { action: "opened" })).status, 204);
+  assert.equal((await deliver(publicRepo, { merged: false })).status, 204);
+  assert.equal((await deliver({ ...publicRepo, id: 1486314273, name: "ModSync.rs" })).status, 204);
+  assert.equal(feeds.size, 0);
+  const id = randomUUID();
+  const first = await Promise.all([deliver(publicRepo, { id }), deliver(publicRepo, { id })]);
+  assert.deepEqual(first.map(response => response.status), [202, 204]);
+  assert.equal(messages.length, 0);
+  const feed = feeds.get("kolto-labs");
+  async function fire(at = alarmTime) {
+    now = at;
+    alarmTime = null;
+    await feed.alarm();
+  }
+  await fire();
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].thread_name, "📦 example");
+  assert.equal(messages[0].embeds[0].title, "📦 example · PR #42 merged");
+  assert.equal(messages[0].embeds[0].description, note);
+  assert.equal(messages[0].embeds[0].footer.text, "⭐ 1 GitHub star");
+  assert.deepEqual(messages[0].allowed_mentions, { parse: [] });
+
+  const second = { ...publicRepo, id: 11, name: "second" };
+  const secondId = randomUUID();
+  assert.equal((await deliver(second, { id: secondId, title: "Improve setup", markdown: "" })).status, 202);
+  assert.equal((await deliver(second, { number: 43, title: "Simplify setup", markdown: "" })).status, 202);
+  assert.equal((await deliver(second, { id: secondId })).status, 204);
+  assert.equal(messages.length, 1);
+  rejectDiscord = true;
+  await fire();
+  assert.equal(messages.length, 1);
+  assert.equal(feed.sql.exec("SELECT ready_at FROM public_queue WHERE delivery = ?",
+    secondId).toArray()[0].ready_at, now + 2250);
+  rejectDiscord = false;
+  await fire();
+  assert.equal(messages.length, 2);
+  assert.match(messages[1].embeds[0].description, /Simplify setup/);
+  assert.match(messages[1].embeds[0].url, /pull\/43$/);
+  assert.equal(messages[1].embeds[0].footer, undefined);
+  assert.equal(messages[1].thread_name, "📦 second");
+  await fire();
+  assert.equal(messages.length, 3);
+  assert.match(messages[2].embeds[0].description, /Improve setup/);
+  assert.match(messages[2].embeds[0].url, /pull\/42$/);
+  assert.equal(messages[2].url.searchParams.get("thread_id"), "102");
+
+  const formerlyPublic = { ...publicRepo, id: 12, name: "became-private" };
+  assert.equal((await deliver(formerlyPublic)).status, 202);
+  await fire();
+  assert.equal(messages.length, 3);
+  const renamed = { ...publicRepo, name: "example-renamed" };
+  assert.equal((await deliver(renamed)).status, 202);
+  githubReset = Math.ceil((now + 45000) / 1000);
+  await fire();
+  assert.equal(messages.length, 3);
+  assert.equal(alarmTime, githubReset * 1000 + 5000);
+  githubReset = 0;
+  await fire();
+  assert.equal(messages[3].url.searchParams.get("thread_id"), "101");
+
+  assert.equal((await deliver(second, { event: "release", action: "published" })).status, 204);
+  assert.equal(messages.length, 4);
+  now += threeDays;
+  const privateRepo = { ...publicRepo, id: 98765, name: "secret-project", private: true, visibility: "private" };
+  const clueOptions = { label: "discord-hint-mix-and-match", markdown: "Internal ticket and secret feature title" };
+  assert.equal((await deliver(privateRepo, { markdown: "Internal ticket and secret feature title", title: "secret title" })).status, 202);
+  assert.ok(alarmTime >= now + 12 * 60 * 60 * 1000);
+  await fire(now + 1000);
+  assert.equal(messages.length, 4);
+  rejectDiscord = true;
+  await fire();
+  assert.equal(alarmTime, now + 2250);
+  rejectDiscord = false;
+  await fire();
+  assert.equal(messages.length, 5);
+  assert.equal(messages[4].thread_name, "Workshop notes");
+  assert.equal(messages[4].embeds, undefined);
+  assert.match(messages[4].content, /another piece of the workshop/);
+  assert.doesNotMatch(messages[4].content, /secret|98765|github\.com|ticket/);
+  now += threeDays;
+  assert.equal((await deliver(privateRepo, clueOptions)).status, 202);
+  await fire();
+  assert.equal(messages.length, 6);
+  assert.match(messages[5].content, /combinations easier to try/);
+  assert.equal(messages[5].url.searchParams.get("thread_id"), "105");
+  assert.equal((await deliver(privateRepo, clueOptions)).status, 204);
+});
+
+test("reconciles an existing project title as the bot and leaves foreign and private threads alone", async t => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
+  db.exec("INSERT INTO threads VALUES (0, '100'), (10, '101'), (11, '102'), (12, '103')");
+  const calls = [];
+  let savedName = "kotor-mcp";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push([url, options.method]);
+    const id = Number(url.split("/").at(-1));
+    if (url.startsWith("https://api.github.com/")) {
+      return id === 12 ? new Response(null, { status: 404 }) : Response.json({
+        id, name: "kotor-mcp", private: false, visibility: "public", owner: { login: "kolto-labs" },
+      });
+    }
+    assert.equal(options.headers.authorization, "Bot test-bot");
+    if (options.method === "PATCH") {
+      assert.equal(id, 101);
+      savedName = JSON.parse(options.body).name;
+    }
+    return Response.json({
+      id: String(id), type: 11, parent_id: id === 101 ? "999" : "998", name: savedName,
+    });
+  });
+  const feed = new ActivityFeed({ storage: {
+    sql: { exec: (query, ...parameters) => ({
+      toArray: () => db.prepare(query).all(...parameters),
+    }) },
+    transactionSync: action => action(),
+  } }, {
+    GITHUB_ORG: "kolto-labs", DISCORD_ACTIVITY_FORUM: "999", DISCORD_BOT_TOKEN: "test-bot",
+  });
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 2, failed: 0 });
+  assert.equal(savedName, "🧰 KotOR MCP · Modding tools");
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 3, failed: 0 });
+  assert.equal(calls.filter(([, method]) => method === "PATCH").length, 1);
+  assert.ok(!calls.some(([url]) => url.endsWith("/100") || url.endsWith("/103")));
+});
