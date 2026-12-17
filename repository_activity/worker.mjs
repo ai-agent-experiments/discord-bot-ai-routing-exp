@@ -73,11 +73,13 @@ function eventUpdate(body, event, org) {
   const repo = body.repository;
   if (event === "issues") {
     const issue = body.issue;
-    const label = body.label?.name;
+    const label = body.action === "edited"
+      ? issue?.labels?.find(label => label.name === "roadmap-announce")?.name
+      : body.label?.name;
     if (repo?.owner?.login?.toLowerCase() !== org || repo.private !== false ||
         repo.visibility !== "public" || !Number.isSafeInteger(repo.id) || repo.id < 1 ||
         !/^[\w-][\w.-]{0,99}$/.test(repo.name ?? "") ||
-        body.action !== "labeled" || issue?.state !== "open" || issue.pull_request ||
+        (body.action !== "labeled" && !(body.action === "edited" && label === "roadmap-announce")) || issue?.state !== "open" || issue.pull_request ||
         !Number.isSafeInteger(issue.number) || issue.number < 1 ||
         (label !== "roadmap-request" && label !== "roadmap-announce")) return;
     const message = label === "roadmap-request"
@@ -86,7 +88,7 @@ function eventUpdate(body, event, org) {
     return {
       repository: repo.id,
       name: repo.name,
-      key: `roadmap:${repo.id}:${issue.number}:${label}`,
+      key: label === "roadmap-request" ? `roadmap:${repo.id}:${issue.number}:${label}` : undefined,
       content: `${message} <https://github.com/${org}/${repo.name}/issues/${issue.number}>`,
     };
   }
@@ -174,6 +176,9 @@ export class ActivityFeed {
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS roadmap_messages (
+      repository INTEGER NOT NULL, issue INTEGER NOT NULL, channel TEXT NOT NULL,
+      message TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(repository, issue))`);
     this.sql.exec("CREATE TABLE IF NOT EXISTS cadence (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sent_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS pending_clue (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), delivery TEXT NOT NULL, content TEXT NOT NULL, ready_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS posted_clues (content TEXT PRIMARY KEY)");
@@ -321,7 +326,7 @@ export class ActivityFeed {
           const metadata = clue ? null : await this.publicRepository(entry);
           if (!clue && !metadata) {
             this.sql.exec("DELETE FROM public_queue WHERE delivery = ?", entry.delivery);
-          } else if (!(await this.publish(entry, metadata)).ok) {
+          } else if (!(await this.publishUpdate(entry, metadata)).ok) {
             throw new Error("Discord rejected the update");
           }
         } catch (error) {
@@ -332,6 +337,77 @@ export class ActivityFeed {
       }
       await this.schedule();
     });
+  }
+
+  async publishUpdate(entry, metadata) {
+    const match = /^The project roadmap is available\. <https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/(\d+)>$/.exec(entry.content);
+    if (!metadata || !match) return this.publish(entry, metadata);
+    const issueNumber = Number(match[1]);
+    const { delivery, repository, name } = entry;
+    const clear = () => this.sql.exec("DELETE FROM public_queue WHERE delivery = ?", delivery);
+    const slug = `${this.org}/${metadata.name ?? name}`;
+    const response = await fetch(`https://api.github.com/repos/${slug}/issues/${issueNumber}`, {
+      headers: { accept: "application/vnd.github+json", "user-agent": "Kolto Labs activity relay" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (response.status === 404 || response.status === 410) { clear(); return success(); }
+    if (!response.ok) return new Response(null, { status: 502 });
+    const issue = await response.json();
+    if (issue.number !== issueNumber || issue.state !== "open" || issue.pull_request ||
+        typeof issue.body !== "string" || !issue.labels?.some(label => label.name === "roadmap-announce")) {
+      clear();
+      return success();
+    }
+    const source = `https://github.com/${slug}/issues/${issueNumber}`;
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(issue.body))),
+      value => value.toString(16).padStart(2, "0")).join("");
+    const previous = this.sql.exec("SELECT * FROM roadmap_messages WHERE repository = ? AND issue = ?",
+      repository, issueNumber).toArray()[0];
+    if (previous?.digest === digest) { clear(); return success(); }
+
+    const webhook = new URL(this.webhook);
+    if (webhook.origin !== "https://discord.com" ||
+        !/^\/api\/webhooks\/\d+\/[\w-]+$/.test(webhook.pathname)) return new Response(null, { status: 503 });
+    const thread = previous?.channel ??
+      this.sql.exec("SELECT id FROM threads WHERE repository = ?", repository).toArray()[0]?.id;
+    webhook.search = "";
+    webhook.searchParams.set("wait", "true");
+    if (thread) webhook.searchParams.set("thread_id", thread);
+    if (previous) webhook.pathname += `/messages/${previous.message}`;
+    const form = new FormData();
+    form.set("payload_json", JSON.stringify({
+      content: `**${projectHeading(name).heading} development roadmap**\n` +
+        `Complete roadmap attached. Source and current work: <${source}>`,
+      allowed_mentions: { parse: [] },
+      attachments: [{ id: 0, filename: "modsync-roadmap.md", description: "Complete GitHub roadmap" }],
+      ...(!thread && { thread_name: projectHeading(name).threadName }),
+    }));
+    form.set("files[0]", new Blob([issue.body], { type: "text/markdown" }), "modsync-roadmap.md");
+    const result = await fetch(webhook, {
+      method: previous ? "PATCH" : "POST", body: form, redirect: "manual", signal: AbortSignal.timeout(15000),
+    });
+    if (!result.ok) {
+      const failure = await result.json().catch(() => null);
+      if (previous && [10003, 10008].includes(failure?.code)) {
+        this.sql.exec("DELETE FROM roadmap_messages WHERE repository = ? AND issue = ?", repository, issueNumber);
+      }
+      if (thread && failure?.code === 10003) this.sql.exec("DELETE FROM threads WHERE repository = ?", repository);
+      throw new Error(`Roadmap publish returned HTTP ${result.status}${failure?.code ? ` (Discord code ${failure.code})` : ""}`);
+    }
+    const message = await result.json();
+    if (!/^\d+$/.test(message?.id ?? "") || !/^\d+$/.test(message?.channel_id ?? "") ||
+        !message.attachments?.some(file => file.filename === "modsync-roadmap.md")) {
+      throw new Error("Discord did not confirm the roadmap attachment");
+    }
+    this.storage.transactionSync(() => {
+      if (!thread) this.sql.exec("INSERT OR REPLACE INTO threads VALUES (?, ?)", repository, message.channel_id);
+      this.sql.exec("INSERT OR REPLACE INTO roadmap_messages VALUES (?, ?, ?, ?, ?)",
+        repository, issueNumber, message.channel_id, message.id, digest);
+      clear();
+    });
+    console.info("Roadmap published", { repository, issue: issueNumber, message: message.id, channel: message.channel_id, digest });
+    return success();
   }
 
   async publish({ delivery, repository, name, content }, metadata) {

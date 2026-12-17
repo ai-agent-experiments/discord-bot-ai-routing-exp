@@ -237,8 +237,51 @@ test("signed roadmap notices are opt-in, public, and use stable issue keys", asy
   assert.equal((await deliver(repo, "roadmap-announce")).status, 202);
   assert.equal((await deliver(repo, "roadmap-request")).status, 202);
   assert.equal(queue.length, 3);
-  assert.equal(queue[0].delivery, queue[1].delivery);
+  assert.notEqual(queue[0].delivery, queue[1].delivery);
   assert.notEqual(queue[0].delivery, queue[2].delivery);
   assert.equal(queue[0].content, "The project roadmap is available. <https://github.com/kolto-labs/ModSync.rs/issues/40>");
   assert.match(queue[2].content, /requested before implementation/);
+});
+
+test("publishes the complete roadmap and updates the same message only when content changes", async t => {
+  const db = new DatabaseSync(":memory:");
+  const storage = {
+    sql: { exec(sql, ...args) { const rows = db.prepare(sql).all(...args); return { toArray: () => rows }; } },
+    transactionSync: run => run(),
+  };
+  const outgoing = [];
+  let body = "# Plan\n\n| Step | Acceptance |\n| --- | --- |\n| Build | Verified |";
+  let state = "open";
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url).startsWith("https://api.github.com/")) {
+      return Response.json({ number: 40, state, body, labels: [{ name: "roadmap-announce" }] });
+    }
+    const payload = JSON.parse(init.body.get("payload_json"));
+    outgoing.push({ url: String(url), method: init.method, payload, body: await init.body.get("files[0]").text() });
+    return Response.json({ id: "333", channel_id: "222", attachments: [{ filename: "modsync-roadmap.md" }] });
+  });
+  const feed = new ActivityFeed({ storage }, {
+    GITHUB_ORG: "kolto-labs", DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/test",
+  });
+  const entry = {
+    repository: 10, name: "ModSync.rs",
+    content: "The project roadmap is available. <https://github.com/kolto-labs/ModSync.rs/issues/40>",
+  };
+  const run = delivery => feed.publishUpdate({ ...entry, delivery }, { name: "ModSync.rs" });
+  assert.equal((await run("first")).status, 204);
+  assert.equal((await run("duplicate")).status, 204);
+  assert.equal(outgoing.length, 1);
+  assert.equal(outgoing[0].body, body);
+  assert.equal(outgoing[0].method, "POST");
+  assert.match(outgoing[0].payload.thread_name, /ModSync/);
+  assert.deepEqual(outgoing[0].payload.allowed_mentions, { parse: [] });
+  body += "\n\n## Next milestone";
+  assert.equal((await run("edited")).status, 204);
+  assert.equal(outgoing[1].body, body);
+  assert.equal(outgoing[1].method, "PATCH");
+  assert.match(outgoing[1].url, /\/messages\/333\?.*thread_id=222/);
+  state = "closed";
+  body = "Closed roadmap";
+  assert.equal((await run("closed")).status, 204);
+  assert.equal(outgoing.length, 2);
 });
