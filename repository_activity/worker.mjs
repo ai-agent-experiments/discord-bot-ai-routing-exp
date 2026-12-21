@@ -184,6 +184,7 @@ export class ActivityFeed {
     this.forum = env.DISCORD_ACTIVITY_FORUM;
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS public_receipts (delivery TEXT PRIMARY KEY, thread TEXT NOT NULL, message TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS cadence (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sent_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS pending_clue (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), delivery TEXT NOT NULL, content TEXT NOT NULL, ready_at INTEGER NOT NULL)");
@@ -253,7 +254,13 @@ export class ActivityFeed {
           "Retry-After": String(Math.max(1, Math.ceil((pending.ready_at - now) / 1000))),
         } });
       }
-      return success();
+      const receipt = repository !== workshop.repository && this.sql.exec(
+        "SELECT thread, message FROM public_receipts WHERE delivery = ?", delivery,
+      ).toArray()[0];
+      return receipt ? new Response(null, { status: 204, headers: {
+        "X-Kolto-Discord-Thread": receipt.thread,
+        "X-Kolto-Discord-Message": receipt.message,
+      } }) : success();
     }
 
     if (repository === workshop.repository) {
@@ -428,6 +435,10 @@ export class ActivityFeed {
         if (content !== privateActivity) this.sql.exec("INSERT INTO posted_clues VALUES (?)", content);
         this.sql.exec("DELETE FROM pending_clue WHERE singleton = 1");
       } else {
+        if (/^\d+$/.test(message.id ?? "")) {
+          this.sql.exec("INSERT OR REPLACE INTO public_receipts VALUES (?, ?, ?)",
+            delivery, message.channel_id ?? thread, message.id);
+        }
         this.sql.exec("DELETE FROM public_queue WHERE delivery = ?", delivery);
       }
     });
@@ -435,6 +446,8 @@ export class ActivityFeed {
   }
 
   recordDelivery(delivery, now) {
+    this.sql.exec("DELETE FROM public_receipts WHERE delivery IN (SELECT id FROM deliveries WHERE sent_at < ?)",
+      now - completedDeliveryLifetime);
     this.sql.exec("DELETE FROM deliveries WHERE sent_at < ?", now - completedDeliveryLifetime);
     this.sql.exec("INSERT INTO deliveries (id, sent_at) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET sent_at = excluded.sent_at", delivery, now);
   }

@@ -32,7 +32,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
     }
     if (rejectDiscord) return Response.json({ retry_after: 2.25 }, { status: 429 });
     messages.push({ url: new URL(url), ...JSON.parse(init.body) });
-    return Response.json({ channel_id: String(100 + messages.length) });
+    return Response.json({ channel_id: new URL(url).searchParams.get("thread_id") ?? String(100 + messages.length), id: String(1000 + messages.length) });
   });
   const feeds = new Map();
   const env = {
@@ -116,6 +116,11 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(messages[0].embeds[0].description, undefined);
   assert.equal(messages[0].embeds[0].footer, undefined);
   assert.deepEqual(messages[0].allowed_mentions, { parse: [] });
+  const receipt = await deliver(publicRepo, { id });
+  assert.equal(receipt.status, 204);
+  assert.equal(receipt.headers.get("X-Kolto-Discord-Thread"), "101");
+  assert.equal(receipt.headers.get("X-Kolto-Discord-Message"), "1001");
+  assert.equal(messages.length, 1);
 
   const second = { ...publicRepo, id: 11, name: "second" };
   const secondId = randomUUID();
