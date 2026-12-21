@@ -1,0 +1,16 @@
+{
+  "name": "kolto-github-discord",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-16",
+  "workers_dev": true,
+  "preview_urls": false,
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "vars": {
+    "GITHUB_ORG": "kolto-labs",
+    "DISCORD_ACTIVITY_FORUM": "1582827346258305034"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "FEED", "class_name": "ActivityFeed" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ActivityFeed"] }]
+}
