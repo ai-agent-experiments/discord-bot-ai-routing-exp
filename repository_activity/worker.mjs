@@ -292,6 +292,14 @@ export class ActivityFeed {
   }
 
   async schedule() {
+    const now = Date.now();
+    // Give old, unclassified retries one early recheck when the same route has since succeeded.
+    this.sql.exec(`UPDATE public_queue SET ready_at = ?, last_error = 'Rechecking after a successful project delivery'
+      WHERE ready_at > ? AND last_error IS NULL AND EXISTS (
+        SELECT 1 FROM public_receipts AS receipt JOIN deliveries ON deliveries.id = receipt.delivery
+        WHERE receipt.repository = public_queue.repository AND sent_at > public_queue.first_at
+          AND sent_at >= ?
+      )`, now, now, now - 10 * 60 * 1000);
     const { next } = this.sql.exec("SELECT min(ready_at) AS next FROM public_queue").toArray()[0];
     const clue = this.sql.exec("SELECT ready_at FROM pending_clue WHERE singleton = 1").toArray()[0];
     const privateReady = clue ? Math.max(clue.ready_at, this.nextPrivatePostTime()) : Infinity;

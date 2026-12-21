@@ -241,6 +241,25 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(messages.length, beforePage + 1);
   assert.match(messages.at(-1).embeds[0].url, /pull\/63$/);
 
+  githubReset = 0;
+  const older = randomUUID();
+  const otherProject = randomUUID();
+  const classifiedRetry = randomUUID();
+  await deliver(publicRepo, { id: older, number: 64 });
+  await deliver(second, { id: otherProject, number: 65 });
+  await deliver(publicRepo, { id: classifiedRetry, number: 66 });
+  const retryAt = now + 30 * 60 * 1000;
+  feed.sql.exec("UPDATE public_queue SET ready_at = ? WHERE delivery IN (?, ?, ?)",
+    retryAt, older, otherProject, classifiedRetry);
+  feed.sql.exec("UPDATE public_queue SET last_error = ? WHERE delivery = ?", "Discord rate limited the update", classifiedRetry);
+  now += 1000;
+  await deliver(publicRepo, { number: 67 });
+  await fire();
+  assert.match(messages.at(-1).embeds[0].url, /pull\/67$/);
+  await fire();
+  assert.match(messages.at(-1).embeds[0].url, /pull\/64$/);
+  assert.equal(feed.sql.exec("SELECT count(*) AS kept FROM public_queue WHERE ready_at = ?", retryAt).toArray()[0].kept, 2);
+
 });
 
 test("reconciles an existing project title as the bot and leaves foreign and private threads alone", async t => {
