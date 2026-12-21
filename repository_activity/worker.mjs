@@ -25,6 +25,32 @@ function publicPullRequestNumber(content) {
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
+function changeIcon(copy) {
+  if (/\b(?:animat\w*|animation clips?)\b/i.test(copy)) return "🎞️";
+  if (/\b(?:mesh(?:es)?|collision|walkmesh)\b/i.test(copy)) return "🧱";
+  if (/\b(?:textures?|particles?|fog)\b/i.test(copy)) return "🎨";
+  if (/\b(?:archives?|ERF|RIM|BIFF|GFF)\b/i.test(copy)) return "🗂️";
+  if (/^(?:fix|correct|restore|preserve|prevent|keep)\b/i.test(copy)) return "🛠️";
+  if (/^(?:document|explain|clarify|describe)\b/i.test(copy)) return "📝";
+  if (/^(?:add|enable|support|introduce|allow)\b/i.test(copy)) return "✨";
+  return "🔧";
+}
+
+function shortContext(copy) {
+  if (/\bAABB\b.*\bcollision\b/i.test(copy)) {
+    return "Collision data helps the game tell where a character can move and what blocks the way.";
+  }
+  if (/\bGFF\b.*\bscalars?\b/i.test(copy)) {
+    return "A scalar is a single value, such as a number, inside a game data file.";
+  }
+  if (/\bencod(?:e|ing)\b.*\banimation clips?\b/i.test(copy)) {
+    return "An animation clip stores a sequence of movements for a model.";
+  }
+  if (/\b(?:ERF and RIM|BIFF V1)\b/i.test(copy)) {
+    return "These archive formats bundle game resources together in one file.";
+  }
+}
+
 function publicPresentation(name, content) {
   const { threadName, color } = projectHeading(name);
   const link = content.match(/\n\nSee the change · <(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+))>$/);
@@ -36,10 +62,12 @@ function publicPresentation(name, content) {
   const copy = legacyTitle ? cleanPullRequestTitle(legacyTitle) : legacyFallback.test(summary) ? "" : summary;
   const embed = { color };
   if (copy.length > 120) {
-    embed.description = `${copy}\n\n[View PR #${link[2]} on GitHub](${link[1]})`;
+    embed.description = `${changeIcon(copy)} ${copy}\n\n[View PR #${link[2]} on GitHub](${link[1]})`;
   } else {
-    embed.title = copy || `View PR #${link[2]} on GitHub`;
+    embed.title = copy ? `${changeIcon(copy)} ${copy}` : `🔎 View PR #${link[2]} on GitHub`;
     embed.url = link[1];
+    const context = shortContext(copy);
+    if (context) embed.description = context;
   }
   return { threadName, message: { embeds: [embed] } };
 }

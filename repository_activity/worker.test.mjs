@@ -116,7 +116,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   await fire();
   assert.equal(messages.length, 1);
   assert.equal(messages[0].thread_name, "📦 example");
-  assert.equal(messages[0].embeds[0].title, note);
+  assert.equal(messages[0].embeds[0].title, `🔧 ${note}`);
   assert.equal(messages[0].embeds[0].description, undefined);
   assert.equal(messages[0].embeds[0].footer, undefined);
   assert.deepEqual(messages[0].allowed_mentions, { parse: [] });
@@ -149,7 +149,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(messages[1].thread_name, "📦 second");
   await fire();
   assert.equal(messages.length, 3);
-  assert.match(messages[2].embeds[0].title, /^Improve setup$/);
+  assert.equal(messages[2].embeds[0].title, "🔧 Improve setup");
   assert.match(messages[2].embeds[0].url, /pull\/42$/);
   assert.equal(messages[2].url.searchParams.get("thread_id"), "102");
 
@@ -199,11 +199,11 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   await fire();
   assert.deepEqual(messages.at(-1).embeds[0], {
     color: 0x5575B7,
-    description: longerNote + "\n\n[View PR #51 on GitHub](https://github.com/kolto-labs/example/pull/51)",
+    description: "🧱 " + longerNote + "\n\n[View PR #51 on GitHub](https://github.com/kolto-labs/example/pull/51)",
   });
   assert.equal((await deliver(publicRepo, { number: 52, title: "@everyone", markdown: "" })).status, 202);
   await fire();
-  assert.equal(messages.at(-1).embeds[0].title, "View PR #52 on GitHub");
+  assert.equal(messages.at(-1).embeds[0].title, "🔎 View PR #52 on GitHub");
   // A new merge recreates a deleted project thread in the same alarm.
   deletedThread = "101";
   assert.equal((await deliver(publicRepo, { number: 60 })).status, 202);
@@ -259,6 +259,15 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   await fire();
   assert.match(messages.at(-1).embeds[0].url, /pull\/64$/);
   assert.equal(feed.sql.exec("SELECT count(*) AS kept FROM public_queue WHERE ready_at = ?", retryAt).toArray()[0].kept, 2);
+
+  await deliver(publicRepo, { number: 68, markdown: "", title: "Encode Odyssey tile AABB collision nodes" });
+  await fire(now + 1000);
+  assert.deepEqual(messages.at(-1).embeds[0], {
+    color: 0x5575B7,
+    title: "🧱 Encode Odyssey tile AABB collision nodes",
+    url: "https://github.com/kolto-labs/example/pull/68",
+    description: "Collision data helps the game tell where a character can move and what blocks the way.",
+  });
 
 });
 
