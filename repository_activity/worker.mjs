@@ -493,9 +493,6 @@ export class ActivityFeed {
         this.sql.exec("SELECT 1 FROM thread_intros WHERE id = ?", id).toArray().length) return;
     // An old receipt can refer to a thread that has since been replaced.
     if (this.sql.exec("SELECT id FROM threads WHERE repository = ?", repository).toArray()[0]?.id !== id) return;
-    const project = await this.publicRepository({ repository, name });
-    if (!project?.name) return;
-
     const webhook = discordWebhook(this.webhook);
     if (!webhook) return;
     webhook.pathname += `/messages/${id}`;
@@ -506,6 +503,21 @@ export class ActivityFeed {
     if (!response.ok) throw new Error(`Reading the Discord starter returned HTTP ${response.status}`);
     const message = await response.json();
     if (message.id !== id || message.channel_id !== id) return;
+    if (!name) {
+      const links = [
+        ...(message.embeds ?? []).map(embed => embed.url ?? ""),
+        ...(message.content ?? "").split(/[\s<>]+/),
+      ];
+      for (const link of links) {
+        const parts = link.match(/^https:\/\/github\.com\/([\w.-]+)\/([\w.-]{1,100})\/pull\/\d+$/i);
+        if (parts?.[1].toLowerCase() === this.org) {
+          name = parts[2];
+          break;
+        }
+      }
+    }
+    const project = await this.publicRepository({ repository, name });
+    if (!project?.name) return;
     const intro = repositoryIntro(this.org, project);
     const previous = message.content ?? "";
     const linkPrefix = `${intro.link}\n\n`;

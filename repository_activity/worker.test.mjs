@@ -277,6 +277,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   t.mock.method(globalThis, "fetch", async (url, options) => {
     const target = new URL(url);
     if (target.hostname === "api.github.com") {
+      assert.equal(target.pathname, "/repos/kolto-labs/example");
       return Response.json({ id: 10, name: "example", private: false, visibility: "public",
         owner: { login: "kolto-labs" }, description: "Tools for editing game files." });
     }
@@ -288,9 +289,9 @@ test("queues each public merge, reuses repository threads, and keeps private upd
       patch.push(payload);
       return Response.json({ id: replacement, content: payload.content });
     }
-    return Response.json({ id: replacement, channel_id: replacement, content: "**GitHub** · <https://github.com/kolto-labs/example>\n\nExisting opening text", embeds: [{ title: "First PR" }] });
+    return Response.json({ id: replacement, channel_id: replacement, content: "**GitHub** · <https://github.com/kolto-labs/example>\n\nExisting opening text", embeds: [{ title: "First PR", url: "https://github.com/kolto-labs/example/pull/60" }] });
   });
-  await feed.backfillIntro(10, replacement, "example");
+  await feed.backfillIntro(10, replacement);
   await feed.backfillIntro(10, replacement, "example");
   assert.deepEqual(patch, [{
     content: "Tools for editing game files.\n\n**GitHub** · <https://github.com/kolto-labs/example>\n\nExisting opening text",
