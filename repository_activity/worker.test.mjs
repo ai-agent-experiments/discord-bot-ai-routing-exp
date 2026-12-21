@@ -222,6 +222,8 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
   db.exec("INSERT INTO threads VALUES (0, '100'), (10, '101'), (11, '102'), (12, '103')");
+  db.exec("CREATE TABLE public_receipts (delivery TEXT PRIMARY KEY, thread TEXT NOT NULL, message TEXT NOT NULL)");
+  db.exec("INSERT INTO public_receipts VALUES ('before-upgrade', '101', '201')");
   const calls = [];
   let savedName = "kotor-mcp";
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -242,13 +244,17 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
     });
   });
   const feed = new ActivityFeed({ storage: {
-    sql: { exec: (query, ...parameters) => ({
-      toArray: () => db.prepare(query).all(...parameters),
-    }) },
+    sql: { exec: (query, ...parameters) => {
+      const rows = db.prepare(query).all(...parameters);
+      return { toArray: () => rows };
+    } },
     transactionSync: action => action(),
   } }, {
     GITHUB_ORG: "kolto-labs", DISCORD_ACTIVITY_FORUM: "999", DISCORD_BOT_TOKEN: "test-bot",
   });
+  assert.deepEqual({ ...feed.publicReceipt({ delivery: "before-upgrade", repository: 10, content: "" }) },
+    { thread: "101", message: "201" });
+  assert.equal(feed.publicReceipt({ delivery: "before-upgrade", repository: 0, content: "" }), undefined);
   assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 2, failed: 0 });
   assert.equal(savedName, "🧰 KotOR MCP · Modding tools");
   assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 3, failed: 0 });
