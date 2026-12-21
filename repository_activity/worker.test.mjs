@@ -121,6 +121,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.match(messages[0].content, /pull\/42>/);
   assert.equal(messages[0].embeds, undefined);
   assert.deepEqual(messages[0].allowed_mentions, { parse: [] });
+  assert.equal(messages[0].flags, 4096);
   const receipt = await deliver(publicRepo, { id });
   assert.equal(receipt.status, 204);
   assert.equal(receipt.headers.get("X-Kolto-Discord-Thread"), "101");
@@ -155,6 +156,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.match(messages[2].content, /pull\/42>/);
   assert.equal(messages[2].url.searchParams.get("thread_id"), "102");
   assert.doesNotMatch(messages[2].content, /\*\*GitHub\*\*/);
+  assert.equal(messages[2].flags, 4096);
 
   const formerlyPublic = { ...publicRepo, id: 12, name: "became-private" };
   assert.equal((await deliver(formerlyPublic)).status, 202);
@@ -187,6 +189,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(messages.length, 5);
   assert.equal(messages[4].thread_name, "Workshop notes");
   assert.equal(messages[4].embeds, undefined);
+  assert.equal(messages[4].flags, 4096);
   assert.match(messages[4].content, /another piece of the workshop/);
   assert.doesNotMatch(messages[4].content, /secret|98765|github\.com|ticket/);
   now += threeDays;

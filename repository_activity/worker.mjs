@@ -4,6 +4,7 @@ const completedDeliveryLifetime = 7 * 24 * 60 * 60 * 1000;
 const maximumPayloadSize = 25 * 1024 * 1024;
 const hour = 60 * 60 * 1000;
 const privateCooldown = 48 * hour;
+const suppressNotifications = 1 << 12; // Discord SUPPRESS_NOTIFICATIONS.
 const excludedRepository = 1486314273;
 const workshop = { repository: 0, name: "Workshop notes" };
 
@@ -682,6 +683,7 @@ export class ActivityFeed {
         ...payload,
         ...(intro && { content: [intro.content, payload.content].filter(Boolean).join("\n\n") }),
         allowed_mentions: { parse: [] },
+        flags: suppressNotifications,
         ...(!thread && { thread_name: threadName }),
       }),
       redirect: "manual",
