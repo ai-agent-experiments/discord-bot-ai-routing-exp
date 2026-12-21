@@ -13,6 +13,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   let rejectDiscord = false;
   let deletedThread;
   let githubReset = 0;
+  let pageEvidence = null;
   const publicIds = { example: 10, second: 11, "example-renamed": 10 };
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(init.redirect, "manual");
@@ -26,6 +27,9 @@ test("queues each public merge, reuses repository threads, and keeps private upd
       const id = publicIds[new URL(url).pathname.split("/").at(-1)];
       return id ? Response.json({ id, stargazers_count: id === 10 ? 1 : 0, visibility: "public", private: false, owner: { login: "kolto-labs" } }) :
         new Response(null, { status: 404 });
+    }
+    if (new URL(url).hostname === "github.com") {
+      return pageEvidence ? new Response(pageEvidence, { headers: { "content-type": "text/html" } }) : new Response(null, { status: 403 });
     }
     if (new URL(url).searchParams.get("thread_id") === deletedThread) {
       return Response.json({ code: 10003 }, { status: 404 });
@@ -215,6 +219,27 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   alarmTime = null;
   await worker.scheduled(null, env);
   assert.match(messages.at(-1).embeds[0].url, /pull\/62$/);
+
+  githubReset = Math.ceil((now + 45000) / 1000);
+  const page = (id, isPublic) => `<html><head>
+    <meta name="octolytics-dimension-repository_id" content="${id}" />
+    <meta name="octolytics-dimension-repository_nwo" content="kolto-labs/example" />
+    <meta name="octolytics-dimension-repository_public" content="${isPublic}" />
+    </head></html>`;
+  const limitedId = randomUUID();
+  assert.equal((await deliver(publicRepo, { id: limitedId, number: 63 })).status, 202);
+  const beforePage = messages.length;
+  pageEvidence = page(999, true);
+  await fire();
+  assert.equal(messages.length, beforePage);
+  assert.match((await deliver(publicRepo, { id: limitedId, number: 63 })).headers.get("X-Kolto-Retry-Reason"), /403/);
+  pageEvidence = page(10, false);
+  await fire();
+  assert.equal(messages.length, beforePage);
+  pageEvidence = page(10, true);
+  await fire();
+  assert.equal(messages.length, beforePage + 1);
+  assert.match(messages.at(-1).embeds[0].url, /pull\/63$/);
 
 });
 

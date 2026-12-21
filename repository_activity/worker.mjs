@@ -57,11 +57,56 @@ const workshopClues = {
 
 const privateActivity = "Behind the scenes, another piece of the workshop is taking shape. We’ll share what it makes possible when there’s something ready to show.";
 
+function githubRateLimited(response) {
+  return response.status === 429 || (response.status === 403 &&
+    (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")));
+}
+
+async function publicRepositoryPage(org, { repository, name }) {
+  if (!/^[\w.-]{1,100}$/.test(name ?? "") || /^\.{1,2}$/.test(name)) return null;
+  const response = await fetch(`https://github.com/${org}/${name}`, {
+    headers: { accept: "text/html", "cache-control": "no-cache", "user-agent": "Kolto Labs activity relay" },
+    redirect: "manual",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html") || !response.body) return null;
+
+  // Only read metadata in GitHub's document head, before any repository content.
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let html = "";
+  try {
+    while (html.length < 65536) {
+      const { done, value } = await reader.read();
+      if (done) return null;
+      html += decoder.decode(value, { stream: true });
+      const end = html.indexOf("</head>");
+      if (end < 0) continue;
+      const head = html.slice(0, end);
+      const meta = key => [...head.matchAll(
+        new RegExp(`<meta name="octolytics-dimension-repository_${key}" content="([^"]*)"`, "g"),
+      )].map(match => match[1]);
+      const ids = meta("id");
+      const names = meta("nwo");
+      const flags = meta("public");
+      const [id] = ids;
+      const [fullName] = names;
+      const [visibility] = flags;
+      if (ids.length === 1 && names.length === 1 && flags.length === 1 &&
+          id === String(repository) && fullName?.toLowerCase() === `${org}/${name.toLowerCase()}` &&
+          visibility === "true") return { id: repository, name: fullName.split("/")[1] };
+      return null;
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  return null;
+}
+
 function retryDelay(response, service, now) {
   const exhausted = service === "GitHub" && response.headers.get("x-ratelimit-remaining") === "0";
   const retryAfter = response.headers.get("retry-after");
-  if (response.status !== 429 && !(service === "GitHub" && response.status === 403 &&
-      (exhausted || retryAfter !== null))) return hour;
+  if (service === "GitHub" ? !githubRateLimited(response) : response.status !== 429) return hour;
 
   const wait = retryAfter === null ? 0 : Number(retryAfter) * 1000;
   const dateWait = retryAfter !== null && !Number.isFinite(wait) ? Date.parse(retryAfter) - now : 0;
@@ -202,10 +247,14 @@ export class ActivityFeed {
     this.sql.exec("CREATE TABLE IF NOT EXISTS cadence (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sent_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS pending_clue (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), delivery TEXT NOT NULL, content TEXT NOT NULL, ready_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS posted_clues (content TEXT PRIMARY KEY)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS github_backoff (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), retry_at INTEGER NOT NULL)");
     this.storage.transactionSync(() => {
       this.sql.exec("CREATE TABLE IF NOT EXISTS public_queue (delivery TEXT PRIMARY KEY, repository INTEGER NOT NULL, name TEXT NOT NULL, content TEXT NOT NULL, first_at INTEGER NOT NULL, ready_at INTEGER NOT NULL)");
+      if (!this.sql.exec("PRAGMA table_info(public_queue)").toArray().some(column => column.name === "last_error")) {
+        this.sql.exec("ALTER TABLE public_queue ADD COLUMN last_error TEXT");
+      }
       if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'pending_public' AND type = 'table'").toArray().length) {
-        this.sql.exec(`INSERT OR IGNORE INTO public_queue
+        this.sql.exec(`INSERT OR IGNORE INTO public_queue (delivery, repository, name, content, first_at, ready_at)
           SELECT delivery, repository, name, content, first_at, ready_at FROM pending_public`);
         this.sql.exec("DROP TABLE pending_public");
       }
@@ -276,10 +325,11 @@ export class ActivityFeed {
     const now = Date.now();
     if (this.sql.exec("SELECT 1 FROM deliveries WHERE id = ?", delivery).toArray().length) {
       await this.schedule();
-      const pending = this.sql.exec("SELECT ready_at FROM public_queue WHERE delivery = ?", delivery).toArray()[0];
+      const pending = this.sql.exec("SELECT ready_at, last_error FROM public_queue WHERE delivery = ?", delivery).toArray()[0];
       if (pending) {
         return new Response(null, { status: 202, headers: {
           "Retry-After": String(Math.max(1, Math.ceil((pending.ready_at - now) / 1000))),
+          ...(pending.last_error && { "X-Kolto-Retry-Reason": pending.last_error }),
         } });
       }
       return success();
@@ -301,7 +351,7 @@ export class ActivityFeed {
     }
 
     this.storage.transactionSync(() => {
-      this.sql.exec("INSERT OR IGNORE INTO public_queue VALUES (?, ?, ?, ?, ?, ?)",
+      this.sql.exec("INSERT OR IGNORE INTO public_queue (delivery, repository, name, content, first_at, ready_at) VALUES (?, ?, ?, ?, ?, ?)",
         delivery, repository, name, content, now, now);
       this.recordDelivery(delivery, now);
     });
@@ -311,6 +361,14 @@ export class ActivityFeed {
 
   async publicRepository(update) {
     if (update.repository === excludedRepository) return null;
+    const now = Date.now();
+    const retryAt = this.sql.exec("SELECT retry_at FROM github_backoff WHERE singleton = 1").toArray()[0]?.retry_at;
+    if (retryAt > now) {
+      const publicPage = await publicRepositoryPage(this.org, update).catch(() => null);
+      if (publicPage) return publicPage;
+      throw new DeliveryError("GitHub API rate-limit cooldown", retryAt - Date.now());
+    }
+
     const path = update.name ? `repos/${this.org}/${update.name}` : `repositories/${update.repository}`;
     const get = path => fetch(`https://api.github.com/${path}`, {
       headers: { "accept": "application/vnd.github+json", "user-agent": "Kolto Labs activity relay" },
@@ -323,10 +381,14 @@ export class ActivityFeed {
     }
     if ([301, 302, 404, 410, 451].includes(response.status)) return null;
     if (!response.ok) {
-      throw new DeliveryError(
-        `Public visibility check returned HTTP ${response.status}`,
-        retryDelay(response, "GitHub", Date.now()),
-      );
+      const checkedAt = Date.now();
+      const delay = retryDelay(response, "GitHub", checkedAt);
+      if (githubRateLimited(response)) {
+        this.sql.exec("INSERT OR REPLACE INTO github_backoff VALUES (1, ?)", checkedAt + delay);
+        const publicPage = await publicRepositoryPage(this.org, update).catch(() => null);
+        if (publicPage) return publicPage;
+      }
+      throw new DeliveryError(`Public visibility check returned HTTP ${response.status}`, delay);
     }
     const repository = await response.json();
     return repository.id === update.repository && repository.private === false &&
@@ -392,7 +454,8 @@ export class ActivityFeed {
           console.warn("Retrying queued activity:", error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, "[redacted]").slice(0, 160) : "unknown");
           const readyAt = Date.now() + (error instanceof DeliveryError ? error.delay : hour);
           if (clue) this.sql.exec("UPDATE pending_clue SET ready_at = ? WHERE singleton = 1", readyAt);
-          else this.sql.exec("UPDATE public_queue SET ready_at = ? WHERE delivery = ?", readyAt, entry.delivery);
+          else this.sql.exec("UPDATE public_queue SET ready_at = ?, last_error = ? WHERE delivery = ?",
+            readyAt, error instanceof DeliveryError ? error.message : "Unexpected delivery failure", entry.delivery);
         }
       }
       await this.schedule();
