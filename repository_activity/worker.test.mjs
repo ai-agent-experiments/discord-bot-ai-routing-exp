@@ -120,6 +120,9 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(receipt.status, 204);
   assert.equal(receipt.headers.get("X-Kolto-Discord-Thread"), "101");
   assert.equal(receipt.headers.get("X-Kolto-Discord-Message"), "1001");
+  const newDeliveryForSamePull = await deliver(publicRepo);
+  assert.equal(newDeliveryForSamePull.status, 204);
+  assert.equal(newDeliveryForSamePull.headers.get("X-Kolto-Discord-Message"), "1001");
   assert.equal(messages.length, 1);
 
   const second = { ...publicRepo, id: 11, name: "second" };
@@ -151,7 +154,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   await fire();
   assert.equal(messages.length, 3);
   const renamed = { ...publicRepo, name: "example-renamed" };
-  assert.equal((await deliver(renamed)).status, 202);
+  assert.equal((await deliver(renamed, { number: 44 })).status, 202);
   githubReset = Math.ceil((now + 45000) / 1000);
   await fire();
   assert.equal(messages.length, 3);

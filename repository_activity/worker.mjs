@@ -20,6 +20,11 @@ function projectHeading(name) {
   return { heading, threadName, color: project.color };
 }
 
+function publicPullRequestNumber(content) {
+  const number = Number(content.match(/\n\nSee the change · <https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)>$/)?.[1]);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
 function publicPresentation(name, content) {
   const { threadName, color } = projectHeading(name);
   const link = content.match(/\n\nSee the change · <(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+))>$/);
@@ -184,7 +189,15 @@ export class ActivityFeed {
     this.forum = env.DISCORD_ACTIVITY_FORUM;
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS public_receipts (delivery TEXT PRIMARY KEY, thread TEXT NOT NULL, message TEXT NOT NULL)");
+    this.storage.transactionSync(() => {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS public_receipts (delivery TEXT PRIMARY KEY, thread TEXT NOT NULL, message TEXT NOT NULL, repository INTEGER, pull_number INTEGER)");
+      const columns = this.sql.exec("PRAGMA table_info(public_receipts)").toArray();
+      if (!columns.some(column => column.name === "repository")) {
+        this.sql.exec("ALTER TABLE public_receipts ADD COLUMN repository INTEGER");
+        this.sql.exec("ALTER TABLE public_receipts ADD COLUMN pull_number INTEGER");
+      }
+      this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS public_receipts_pull ON public_receipts (repository, pull_number)");
+    });
     this.sql.exec("CREATE TABLE IF NOT EXISTS threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS cadence (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sent_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS pending_clue (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), delivery TEXT NOT NULL, content TEXT NOT NULL, ready_at INTEGER NOT NULL)");
@@ -243,8 +256,23 @@ export class ActivityFeed {
     }
   }
 
+  publicReceipt({ delivery, repository, content }) {
+    if (repository === workshop.repository) return;
+    return this.sql.exec(
+      "SELECT thread, message FROM public_receipts WHERE delivery = ? OR (repository = ? AND pull_number = ?)",
+      delivery, repository, publicPullRequestNumber(content),
+    ).toArray()[0];
+  }
+
   async accept(update) {
     const { delivery, repository, name, content } = update;
+    const receipt = this.publicReceipt(update);
+    if (receipt) {
+      return new Response(null, { status: 204, headers: {
+        "X-Kolto-Discord-Thread": receipt.thread,
+        "X-Kolto-Discord-Message": receipt.message,
+      } });
+    }
     const now = Date.now();
     if (this.sql.exec("SELECT 1 FROM deliveries WHERE id = ?", delivery).toArray().length) {
       await this.schedule();
@@ -254,13 +282,7 @@ export class ActivityFeed {
           "Retry-After": String(Math.max(1, Math.ceil((pending.ready_at - now) / 1000))),
         } });
       }
-      const receipt = repository !== workshop.repository && this.sql.exec(
-        "SELECT thread, message FROM public_receipts WHERE delivery = ?", delivery,
-      ).toArray()[0];
-      return receipt ? new Response(null, { status: 204, headers: {
-        "X-Kolto-Discord-Thread": receipt.thread,
-        "X-Kolto-Discord-Message": receipt.message,
-      } }) : success();
+      return success();
     }
 
     if (repository === workshop.repository) {
@@ -360,7 +382,7 @@ export class ActivityFeed {
 
       if (entry) {
         try {
-          const metadata = clue ? null : await this.publicRepository(entry);
+          const metadata = clue || this.publicReceipt(entry) ? null : await this.publicRepository(entry);
           if (!clue && !metadata) {
             this.sql.exec("DELETE FROM public_queue WHERE delivery = ?", entry.delivery);
           } else if (!(await this.publish(entry, metadata)).ok) {
@@ -436,8 +458,8 @@ export class ActivityFeed {
         this.sql.exec("DELETE FROM pending_clue WHERE singleton = 1");
       } else {
         if (/^\d+$/.test(message.id ?? "")) {
-          this.sql.exec("INSERT OR REPLACE INTO public_receipts VALUES (?, ?, ?)",
-            delivery, message.channel_id ?? thread, message.id);
+          this.sql.exec("INSERT OR REPLACE INTO public_receipts VALUES (?, ?, ?, ?, ?)",
+            delivery, message.channel_id ?? thread, message.id, repository, publicPullRequestNumber(content));
         }
         this.sql.exec("DELETE FROM public_queue WHERE delivery = ?", delivery);
       }
