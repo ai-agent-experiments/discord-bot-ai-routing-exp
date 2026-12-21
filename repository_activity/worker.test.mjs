@@ -116,15 +116,16 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   await fire();
   assert.equal(messages.length, 1);
   assert.equal(messages[0].thread_name, "📦 example");
-  assert.equal(messages[0].content, "Tools for editing game files.\n\n**GitHub** · <https://github.com/kolto-labs/example>");
-  assert.equal(messages[0].embeds[0].title, `🔧 ${note}`);
-  assert.equal(messages[0].embeds[0].description, undefined);
-  assert.equal(messages[0].embeds[0].footer, undefined);
+  assert.match(messages[0].content, /^Tools for editing game files\./);
+  assert.match(messages[0].content, /example>\n\n🔧 A modder can now spot conflicting changes/);
+  assert.match(messages[0].content, /pull\/42>/);
+  assert.equal(messages[0].embeds, undefined);
   assert.deepEqual(messages[0].allowed_mentions, { parse: [] });
   const receipt = await deliver(publicRepo, { id });
   assert.equal(receipt.status, 204);
   assert.equal(receipt.headers.get("X-Kolto-Discord-Thread"), "101");
   assert.equal(receipt.headers.get("X-Kolto-Discord-Message"), "1001");
+  assert.equal(receipt.headers.get("X-Kolto-PR-Summary"), "confirmed");
   const newDeliveryForSamePull = await deliver(publicRepo);
   assert.equal(newDeliveryForSamePull.status, 204);
   assert.equal(newDeliveryForSamePull.headers.get("X-Kolto-Discord-Message"), "1001");
@@ -144,16 +145,16 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   rejectDiscord = false;
   await fire();
   assert.equal(messages.length, 2);
-  assert.match(messages[1].embeds[0].title, /Simplify setup/);
-  assert.match(messages[1].embeds[0].url, /pull\/43$/);
-  assert.equal(messages[1].embeds[0].footer, undefined);
+  assert.match(messages[1].content, /Simplify setup/);
+  assert.match(messages[1].content, /pull\/43>/);
+  assert.equal(messages[1].embeds, undefined);
   assert.equal(messages[1].thread_name, "📦 second");
   await fire();
   assert.equal(messages.length, 3);
-  assert.equal(messages[2].embeds[0].title, "🔧 Improve setup");
-  assert.match(messages[2].embeds[0].url, /pull\/42$/);
+  assert.match(messages[2].content, /^🔧 Improve setup\n/);
+  assert.match(messages[2].content, /pull\/42>/);
   assert.equal(messages[2].url.searchParams.get("thread_id"), "102");
-  assert.equal(messages[2].content, undefined);
+  assert.doesNotMatch(messages[2].content, /\*\*GitHub\*\*/);
 
   const formerlyPublic = { ...publicRepo, id: 12, name: "became-private" };
   assert.equal((await deliver(formerlyPublic)).status, 202);
@@ -199,13 +200,12 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   const longerNote = "Modders can now move a room into another kit without rebuilding its collision layout. That keeps the pieces that make a room playable together while they iterate.";
   assert.equal((await deliver(publicRepo, { number: 51, markdown: `## Discord update\n${longerNote}` })).status, 202);
   await fire();
-  assert.deepEqual(messages.at(-1).embeds[0], {
-    color: 0x5575B7,
-    description: "🧱 " + longerNote + "\n\n[View PR #51 on GitHub](https://github.com/kolto-labs/example/pull/51)",
-  });
+  assert.equal(messages.at(-1).content,
+    "🧱 " + longerNote + "\n[PR #51 on GitHub](<https://github.com/kolto-labs/example/pull/51>)");
+
   assert.equal((await deliver(publicRepo, { number: 52, title: "@everyone", markdown: "" })).status, 202);
   await fire();
-  assert.equal(messages.at(-1).embeds[0].title, "🔎 View PR #52 on GitHub");
+  assert.match(messages.at(-1).content, /^🔎 PR #52 was merged\./);
   // A new merge recreates a deleted project thread in the same alarm.
   deletedThread = "101";
   assert.equal((await deliver(publicRepo, { number: 60 })).status, 202);
@@ -220,7 +220,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal((await deliver(second, { number: 62 })).status, 202);
   alarmTime = null;
   await worker.scheduled(null, env);
-  assert.match(messages.at(-1).embeds[0].url, /pull\/62$/);
+  assert.match(messages.at(-1).content, /pull\/62>/);
 
   githubReset = Math.ceil((now + 45000) / 1000);
   const page = (id, isPublic) => `<html><head>
@@ -241,7 +241,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   pageEvidence = page(10, true);
   await fire();
   assert.equal(messages.length, beforePage + 1);
-  assert.match(messages.at(-1).embeds[0].url, /pull\/63$/);
+  assert.match(messages.at(-1).content, /pull\/63>/);
 
   githubReset = 0;
   const older = randomUUID();
@@ -257,19 +257,21 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   now += 1000;
   await deliver(publicRepo, { number: 67 });
   await fire();
-  assert.match(messages.at(-1).embeds[0].url, /pull\/67$/);
+  assert.match(messages.at(-1).content, /pull\/67>/);
   await fire();
-  assert.match(messages.at(-1).embeds[0].url, /pull\/64$/);
+  assert.match(messages.at(-1).content, /pull\/64>/);
   assert.equal(feed.sql.exec("SELECT count(*) AS kept FROM public_queue WHERE ready_at = ?", retryAt).toArray()[0].kept, 2);
 
   await deliver(publicRepo, { number: 68, markdown: "", title: "Encode Odyssey tile AABB collision nodes" });
   await fire(now + 1000);
-  assert.deepEqual(messages.at(-1).embeds[0], {
-    color: 0x5575B7,
-    title: "🧱 Encode Odyssey tile AABB collision nodes",
-    url: "https://github.com/kolto-labs/example/pull/68",
-    description: "Collision data helps the game tell where a character can move and what blocks the way.",
-  });
+  assert.equal(messages.at(-1).content, [
+    "🧱 Encode Odyssey tile AABB collision nodes",
+    "Collision data helps the game tell where a character can move and what blocks the way.",
+    "[PR #68 on GitHub](<https://github.com/kolto-labs/example/pull/68>)",
+  ].join("\n"));
+  await deliver(publicRepo, { number: 69, markdown: "## Summary\n- Fix archive extraction when the destination folder contains spaces.", title: "fix: update archiver" });
+  await fire(now + 1000);
+  assert.match(messages.at(-1).content, /Fix archive extraction when the destination folder contains spaces/);
 
   feed.sql.exec("DELETE FROM thread_intros WHERE id = ?", replacement);
   now += 2 * 60 * 1000;
@@ -297,6 +299,28 @@ test("queues each public merge, reuses repository threads, and keeps private upd
     content: "Tools for editing game files.\n\n**GitHub** · <https://github.com/kolto-labs/example>\n\nExisting opening text",
     allowed_mentions: { parse: [] },
   }]);
+
+  const latest = feed.sql.exec("SELECT delivery, thread, message FROM public_receipts WHERE repository = 10 AND pull_number = 69").toArray()[0];
+  feed.sql.exec("UPDATE public_receipts SET has_summary = 0 WHERE delivery = ?", latest.delivery);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const target = new URL(url);
+    if (target.hostname === "api.github.com") return Response.json({
+      id: 10, name: "example", private: false, visibility: "public", owner: { login: "kolto-labs" },
+    });
+    assert.equal(target.searchParams.get("thread_id"), latest.thread);
+    assert.ok(target.pathname.endsWith(`/messages/${latest.message}`));
+    if (options.method === "PATCH") {
+      const payload = JSON.parse(options.body);
+      assert.deepEqual(payload.embeds, []);
+      assert.equal(payload.content, "🔧 Improve extraction\n[PR #69 on GitHub](<https://github.com/kolto-labs/example/pull/69>)");
+      return Response.json({ id: latest.message, channel_id: latest.thread, content: payload.content });
+    }
+    return Response.json({ id: latest.message, channel_id: latest.thread, content: "",
+      embeds: [{ title: "🔧 Improve extraction", url: "https://github.com/kolto-labs/example/pull/69" }] });
+  });
+  await feed.backfillSummary({ repository: 10, name: "example",
+    content: "Improve extraction\n\nSee the change · <https://github.com/kolto-labs/example/pull/69>" }, latest);
+  assert.equal(feed.sql.exec("SELECT has_summary FROM public_receipts WHERE delivery = ?", latest.delivery).toArray()[0].has_summary, 1);
 
 });
 
@@ -335,7 +359,7 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
     GITHUB_ORG: "kolto-labs", DISCORD_ACTIVITY_FORUM: "999", DISCORD_BOT_TOKEN: "test-bot",
   });
   assert.deepEqual({ ...feed.publicReceipt({ delivery: "before-upgrade", repository: 10, content: "" }) },
-    { thread: "101", message: "201" });
+    { thread: "101", message: "201", has_summary: 0 });
   assert.equal(feed.publicReceipt({ delivery: "before-upgrade", repository: 0, content: "" }), undefined);
   assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 2, failed: 0 });
   assert.equal(savedName, "🧰 KotOR MCP · Modding tools");

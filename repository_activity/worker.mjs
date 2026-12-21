@@ -68,7 +68,7 @@ function discordWebhook(value) {
 }
 
 function publicPresentation(name, content) {
-  const { threadName, color } = projectHeading(name);
+  const { threadName } = projectHeading(name);
   const link = content.match(/\n\nSee the change · <(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+))>$/);
   if (!link) return { threadName, message: { content } };
   const summary = content.slice(0, link.index);
@@ -76,16 +76,12 @@ function publicPresentation(name, content) {
   const legacyTitle = summary.match(/^A new change landed in [\w.-]+: “(.+)”\.$/)?.[1];
   const legacyFallback = /^A new change landed in [\w.-]+\. Follow the link to see what it makes possible\.$/;
   const copy = legacyTitle ? cleanPullRequestTitle(legacyTitle) : legacyFallback.test(summary) ? "" : summary;
-  const embed = { color };
-  if (copy.length > 120) {
-    embed.description = `${changeIcon(copy)} ${copy}\n\n[View PR #${link[2]} on GitHub](${link[1]})`;
-  } else {
-    embed.title = copy ? `${changeIcon(copy)} ${copy}` : `🔎 View PR #${link[2]} on GitHub`;
-    embed.url = link[1];
-    const context = shortContext(copy);
-    if (context) embed.description = context;
-  }
-  return { threadName, message: { embeds: [embed] } };
+  const words = copy.length > 240 ? copy.slice(0, 237).replace(/\s+\S*$/, "").trim() + "…" : copy;
+  const text = words ? `${changeIcon(words)} ${words}` : `🔎 PR #${link[2]} was merged.`;
+  const context = copy.length <= 120 ? shortContext(copy) : undefined;
+  return { threadName, message: {
+    content: [text, context, `[PR #${link[2]} on GitHub](<${link[1]}>)`].filter(Boolean).join("\n"),
+  } };
 }
 
 function cleanPullRequestTitle(title) {
@@ -198,6 +194,15 @@ function impactNote(body) {
   return note.replace(/([\\*_~|])/g, "\\$1");
 }
 
+function authorSummary(body) {
+  if (typeof body !== "string") return;
+  const section = body.match(/^#{2,3}[ \t]+(?:Summary|What changed)[ \t]*\r?\n+([\s\S]+?)(?=\r?\n#{1,6} |$)/im)?.[1];
+  const line = section?.split(/\r?\n/).map(line => line.trim().replace(/^[-*] +/, ""))
+    .find(line => line && !/^(?:[-*] ?\[|[#!]|<!--|[0-9]+\. )/.test(line));
+  if (!line || line.length < 24 || line.length > 350 || /https?:|www\.|[<>@`]|\[[^\]]+\]\(/i.test(line)) return;
+  return line.replace(/([\\*_~|])/g, "\\$1");
+}
+
 function publicTitle(title) {
   if (typeof title !== "string") return;
   const text = title.replace(/\s+/g, " ").trim();
@@ -224,7 +229,7 @@ function eventUpdate(body, event, org) {
       /^\.{1,2}$/.test(repo.name) || !Number.isSafeInteger(body.number) || body.number < 1) return;
 
   const title = publicTitle(pullRequest.title);
-  const note = impactNote(pullRequest.body) ?? (title ? cleanPullRequestTitle(title) : "");
+  const note = impactNote(pullRequest.body) ?? authorSummary(pullRequest.body) ?? (title ? cleanPullRequestTitle(title) : "");
   return {
     repository: repo.id,
     name: repo.name,
@@ -295,11 +300,14 @@ export class ActivityFeed {
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)");
     this.storage.transactionSync(() => {
-      this.sql.exec("CREATE TABLE IF NOT EXISTS public_receipts (delivery TEXT PRIMARY KEY, thread TEXT NOT NULL, message TEXT NOT NULL, repository INTEGER, pull_number INTEGER)");
+      this.sql.exec("CREATE TABLE IF NOT EXISTS public_receipts (delivery TEXT PRIMARY KEY, thread TEXT NOT NULL, message TEXT NOT NULL, repository INTEGER, pull_number INTEGER, has_summary INTEGER NOT NULL DEFAULT 0)");
       const columns = this.sql.exec("PRAGMA table_info(public_receipts)").toArray();
       if (!columns.some(column => column.name === "repository")) {
         this.sql.exec("ALTER TABLE public_receipts ADD COLUMN repository INTEGER");
         this.sql.exec("ALTER TABLE public_receipts ADD COLUMN pull_number INTEGER");
+      }
+      if (!columns.some(column => column.name === "has_summary")) {
+        this.sql.exec("ALTER TABLE public_receipts ADD COLUMN has_summary INTEGER NOT NULL DEFAULT 0");
       }
       this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS public_receipts_pull ON public_receipts (repository, pull_number)");
     });
@@ -391,7 +399,7 @@ export class ActivityFeed {
   publicReceipt({ delivery, repository, content }) {
     if (repository === workshop.repository) return;
     return this.sql.exec(
-      "SELECT thread, message FROM public_receipts WHERE delivery = ? OR (repository = ? AND pull_number = ?)",
+      "SELECT thread, message, has_summary FROM public_receipts WHERE delivery = ? OR (repository = ? AND pull_number = ?)",
       delivery, repository, publicPullRequestNumber(content),
     ).toArray()[0];
   }
@@ -408,9 +416,15 @@ export class ActivityFeed {
     }
     const receipt = this.publicReceipt(update);
     if (receipt) {
+      if (!receipt.has_summary && this.state.waitUntil) {
+        this.state.waitUntil(this.serialize(() => this.backfillSummary(update, receipt)).catch(() => {
+          console.warn("Could not update a public pull request summary");
+        }));
+      }
       return new Response(null, { status: 204, headers: {
         "X-Kolto-Discord-Thread": receipt.thread,
         "X-Kolto-Discord-Message": receipt.message,
+        ...(receipt.has_summary && { "X-Kolto-PR-Summary": "confirmed" }),
         ...(introPresent && threadId === receipt.thread && { "X-Kolto-Thread-Intro": "confirmed" }),
       } });
     }
@@ -486,6 +500,41 @@ export class ActivityFeed {
     return repository.id === update.repository && repository.private === false &&
       repository.visibility === "public" && repository.owner?.login?.toLowerCase() === this.org &&
       /^[\w.-]{1,100}$/.test(repository.name ?? update.name ?? "") ? repository : null;
+  }
+
+  async backfillSummary(update, receipt) {
+    if (update.repository === excludedRepository || update.repository === workshop.repository ||
+        !/^\d+$/.test(receipt.thread) || !/^\d+$/.test(receipt.message)) return;
+    const webhook = discordWebhook(this.webhook);
+    if (!webhook) return;
+    const pr = publicPullRequestNumber(update.content);
+    if (!pr) return;
+    const link = `https://github.com/${this.org}/${update.name}/pull/${pr}`;
+    webhook.pathname += `/messages/${receipt.message}`;
+    webhook.searchParams.set("thread_id", receipt.thread);
+    const options = { redirect: "manual", signal: AbortSignal.timeout(5000) };
+    const response = await fetch(webhook, options);
+    if (!response.ok) return;
+    const current = await response.json();
+    if (current.id !== receipt.message || current.channel_id !== receipt.thread || current.content?.includes(link)) return;
+    const [embed] = current.embeds ?? [];
+    if (current.embeds?.length !== 1 || (embed.url !== link && !embed.description?.includes(`(${link})`))) return;
+    if (!await this.publicRepository(update)) return;
+
+    const summary = publicPresentation(update.name, update.content).message.content;
+    const content = [current.content, summary].filter(Boolean).join("\n\n");
+    if (content.length > 2000) return;
+    const changed = await fetch(webhook, {
+      ...options,
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content, embeds: [], allowed_mentions: { parse: [] } }),
+    });
+    if (!changed.ok) throw new Error(`Updating the Discord summary returned HTTP ${changed.status}`);
+    const confirmed = await changed.json();
+    if (confirmed.id === receipt.message && confirmed.channel_id === receipt.thread && confirmed.content === content) {
+      this.sql.exec("UPDATE public_receipts SET has_summary = 1 WHERE message = ?", receipt.message);
+    }
   }
 
   async backfillIntro(repository, id, name) {
@@ -675,7 +724,7 @@ export class ActivityFeed {
         this.sql.exec("DELETE FROM pending_clue WHERE singleton = 1");
       } else {
         if (/^\d+$/.test(message.id ?? "")) {
-          this.sql.exec("INSERT OR REPLACE INTO public_receipts VALUES (?, ?, ?, ?, ?)",
+          this.sql.exec("INSERT OR REPLACE INTO public_receipts (delivery, thread, message, repository, pull_number, has_summary) VALUES (?, ?, ?, ?, ?, 1)",
             delivery, message.channel_id ?? thread, message.id, repository, publicPullRequestNumber(content));
         }
         this.sql.exec("DELETE FROM public_queue WHERE delivery = ?", delivery);
