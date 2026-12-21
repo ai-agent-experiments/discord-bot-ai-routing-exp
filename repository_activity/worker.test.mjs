@@ -101,7 +101,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(feeds.size, 0);
   const id = randomUUID();
   const first = await Promise.all([deliver(publicRepo, { id }), deliver(publicRepo, { id })]);
-  assert.deepEqual(first.map(response => response.status), [202, 204]);
+  assert.deepEqual(first.map(response => response.status), [202, 202]);
   assert.equal(messages.length, 0);
   const feed = feeds.get("kolto-labs");
   async function fire(at = alarmTime) {
@@ -121,7 +121,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   const secondId = randomUUID();
   assert.equal((await deliver(second, { id: secondId, title: "fix(setup): improve setup", markdown: "" })).status, 202);
   assert.equal((await deliver(second, { number: 43, title: "Simplify setup", markdown: "" })).status, 202);
-  assert.equal((await deliver(second, { id: secondId })).status, 204);
+  assert.equal((await deliver(second, { id: secondId })).status, 202);
   assert.equal(messages.length, 1);
   rejectDiscord = true;
   await fire();

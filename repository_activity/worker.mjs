@@ -247,6 +247,12 @@ export class ActivityFeed {
     const now = Date.now();
     if (this.sql.exec("SELECT 1 FROM deliveries WHERE id = ?", delivery).toArray().length) {
       await this.schedule();
+      const pending = this.sql.exec("SELECT ready_at FROM public_queue WHERE delivery = ?", delivery).toArray()[0];
+      if (pending) {
+        return new Response(null, { status: 202, headers: {
+          "Retry-After": String(Math.max(1, Math.ceil((pending.ready_at - now) / 1000))),
+        } });
+      }
       return success();
     }
 
