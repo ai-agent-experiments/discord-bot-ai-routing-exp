@@ -25,7 +25,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
         } });
       }
       const id = publicIds[new URL(url).pathname.split("/").at(-1)];
-      return id ? Response.json({ id, stargazers_count: id === 10 ? 1 : 0, visibility: "public", private: false, owner: { login: "kolto-labs" } }) :
+      return id ? Response.json({ id, description: id === 10 ? "Tools for editing game files." : null, visibility: "public", private: false, owner: { login: "kolto-labs" } }) :
         new Response(null, { status: 404 });
     }
     if (new URL(url).hostname === "github.com") {
@@ -116,6 +116,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   await fire();
   assert.equal(messages.length, 1);
   assert.equal(messages[0].thread_name, "📦 example");
+  assert.equal(messages[0].content, "Tools for editing game files.\n\n**GitHub** · <https://github.com/kolto-labs/example>");
   assert.equal(messages[0].embeds[0].title, `🔧 ${note}`);
   assert.equal(messages[0].embeds[0].description, undefined);
   assert.equal(messages[0].embeds[0].footer, undefined);
@@ -152,6 +153,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal(messages[2].embeds[0].title, "🔧 Improve setup");
   assert.match(messages[2].embeds[0].url, /pull\/42$/);
   assert.equal(messages[2].url.searchParams.get("thread_id"), "102");
+  assert.equal(messages[2].content, undefined);
 
   const formerlyPublic = { ...publicRepo, id: 12, name: "became-private" };
   assert.equal((await deliver(formerlyPublic)).status, 202);
@@ -268,6 +270,32 @@ test("queues each public merge, reuses repository threads, and keeps private upd
     url: "https://github.com/kolto-labs/example/pull/68",
     description: "Collision data helps the game tell where a character can move and what blocks the way.",
   });
+
+  feed.sql.exec("DELETE FROM thread_intros WHERE id = ?", replacement);
+  now += 2 * 60 * 1000;
+  const patch = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const target = new URL(url);
+    if (target.hostname === "api.github.com") {
+      return Response.json({ id: 10, name: "example", private: false, visibility: "public",
+        owner: { login: "kolto-labs" }, description: "Tools for editing game files." });
+    }
+    assert.equal(target.searchParams.get("thread_id"), replacement);
+    assert.ok(target.pathname.endsWith(`/messages/${replacement}`));
+    if (options.method === "PATCH") {
+      const payload = JSON.parse(options.body);
+      assert.equal(payload.embeds, undefined);
+      patch.push(payload);
+      return Response.json({ id: replacement, content: payload.content });
+    }
+    return Response.json({ id: replacement, channel_id: replacement, content: "**GitHub** · <https://github.com/kolto-labs/example>\n\nExisting opening text", embeds: [{ title: "First PR" }] });
+  });
+  await feed.backfillIntro(10, replacement, "example");
+  await feed.backfillIntro(10, replacement, "example");
+  assert.deepEqual(patch, [{
+    content: "Tools for editing game files.\n\n**GitHub** · <https://github.com/kolto-labs/example>\n\nExisting opening text",
+    allowed_mentions: { parse: [] },
+  }]);
 
 });
 

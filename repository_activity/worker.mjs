@@ -51,6 +51,22 @@ function shortContext(copy) {
   }
 }
 
+function repositoryIntro(org, project) {
+  const link = `**GitHub** · <https://github.com/${org}/${project.name}>`;
+  const description = typeof project.description === "string"
+    ? project.description.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim()
+    : "";
+  const summary = Array.from(description).slice(0, 360).join("").replace(/([\\*_~|[`<>])/g, "\\$1");
+  return { link, content: summary ? `${summary}\n\n${link}` : link };
+}
+
+function discordWebhook(value) {
+  const url = new URL(value);
+  if (url.origin !== "https://discord.com" || !/^\/api\/webhooks\/\d+\/[\w-]+$/.test(url.pathname)) return null;
+  url.search = "";
+  return url;
+}
+
 function publicPresentation(name, content) {
   const { threadName, color } = projectHeading(name);
   const link = content.match(/\n\nSee the change · <(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+))>$/);
@@ -122,7 +138,20 @@ async function publicRepositoryPage(org, { repository, name }) {
       const [visibility] = flags;
       if (ids.length === 1 && names.length === 1 && flags.length === 1 &&
           id === String(repository) && fullName?.toLowerCase() === `${org}/${name.toLowerCase()}` &&
-          visibility === "true") return { id: repository, name: fullName.split("/")[1] };
+          visibility === "true") {
+        const project = { id: repository, name: fullName.split("/")[1] };
+        const encoded = head.match(/<meta property="og:description" content="([^"]*)"/)?.[1];
+        const suffix = [
+          `Contribute to ${fullName} development by creating an account on GitHub.`,
+          ` - ${fullName}`,
+        ].find(value => encoded?.endsWith(value));
+        if (suffix) {
+          const about = encoded.slice(0, -suffix.length).trim();
+          const entities = { amp: "&", quot: '"', apos: "'", "#39": "'", lt: "<", gt: ">" };
+          project.description = about.replace(/&(amp|quot|apos|#39|lt|gt);/g, (_, entity) => entities[entity]) || null;
+        }
+        return project;
+      }
       return null;
     }
   } finally {
@@ -208,6 +237,8 @@ export default {
     const feed = env.FEED.getByName("kolto-labs");
     const recovery = await feed.fetch("https://repository.internal/drain", { method: "POST" });
     if (!recovery.ok) throw new Error("Repository activity queue recovery failed");
+    const intros = await feed.fetch("https://repository.internal/intros", { method: "POST" });
+    if (!intros.ok) throw new Error("Repository thread descriptions could not all be updated");
     if (!env.DISCORD_BOT_TOKEN || !env.DISCORD_ACTIVITY_FORUM) return;
     const response = await feed.fetch("https://repository.internal/titles", {
       method: "POST",
@@ -255,6 +286,7 @@ export class ActivityFeed {
   pending = Promise.resolve();
 
   constructor(state, env) {
+    this.state = state;
     this.storage = state.storage;
     this.webhook = env.DISCORD_WEBHOOK_URL;
     this.org = env.GITHUB_ORG;
@@ -272,6 +304,7 @@ export class ActivityFeed {
       this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS public_receipts_pull ON public_receipts (repository, pull_number)");
     });
     this.sql.exec("CREATE TABLE IF NOT EXISTS threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS thread_intros (id TEXT PRIMARY KEY)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS cadence (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sent_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS pending_clue (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), delivery TEXT NOT NULL, content TEXT NOT NULL, ready_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS posted_clues (content TEXT PRIMARY KEY)");
@@ -297,6 +330,20 @@ export class ActivityFeed {
     if (request.method === "POST" && new URL(request.url).pathname === "/drain") {
       await this.alarm();
       return success();
+    }
+    if (request.method === "POST" && new URL(request.url).pathname === "/intros") {
+      return this.serialize(async () => {
+        const threads = this.sql.exec("SELECT repository, id FROM threads WHERE repository > 0 AND id NOT IN (SELECT id FROM thread_intros) LIMIT 10").toArray();
+        let failed = 0;
+        for (const { repository, id } of threads) {
+          try {
+            await this.backfillIntro(repository, id);
+          } catch {
+            failed++;
+          }
+        }
+        return Response.json({ failed }, { status: failed ? 502 : 200 });
+      });
     }
     const update = await request.json();
     try {
@@ -351,11 +398,20 @@ export class ActivityFeed {
 
   async accept(update) {
     const { delivery, repository, name, content } = update;
+    const threadId = repository !== workshop.repository &&
+      this.sql.exec("SELECT id FROM threads WHERE repository = ?", repository).toArray()[0]?.id;
+    const introPresent = threadId && this.sql.exec("SELECT 1 FROM thread_intros WHERE id = ?", threadId).toArray().length;
+    if (threadId && !introPresent && this.state.waitUntil) {
+      this.state.waitUntil(this.serialize(() => this.backfillIntro(repository, threadId, name)).catch(() => {
+        console.warn("Could not update a public repository thread description");
+      }));
+    }
     const receipt = this.publicReceipt(update);
     if (receipt) {
       return new Response(null, { status: 204, headers: {
         "X-Kolto-Discord-Thread": receipt.thread,
         "X-Kolto-Discord-Message": receipt.message,
+        ...(introPresent && threadId === receipt.thread && { "X-Kolto-Thread-Intro": "confirmed" }),
       } });
     }
     const now = Date.now();
@@ -432,6 +488,51 @@ export class ActivityFeed {
       /^[\w.-]{1,100}$/.test(repository.name ?? update.name ?? "") ? repository : null;
   }
 
+  async backfillIntro(repository, id, name) {
+    if (repository === excludedRepository || !/^\d+$/.test(id ?? "") ||
+        this.sql.exec("SELECT 1 FROM thread_intros WHERE id = ?", id).toArray().length) return;
+    // An old receipt can refer to a thread that has since been replaced.
+    if (this.sql.exec("SELECT id FROM threads WHERE repository = ?", repository).toArray()[0]?.id !== id) return;
+    const project = await this.publicRepository({ repository, name });
+    if (!project?.name) return;
+
+    const webhook = discordWebhook(this.webhook);
+    if (!webhook) return;
+    webhook.pathname += `/messages/${id}`;
+    webhook.searchParams.set("thread_id", id);
+    const options = { redirect: "manual", signal: AbortSignal.timeout(5000) };
+    const response = await fetch(webhook, options);
+    if (response.status === 404) return;
+    if (!response.ok) throw new Error(`Reading the Discord starter returned HTTP ${response.status}`);
+    const message = await response.json();
+    if (message.id !== id || message.channel_id !== id) return;
+    const intro = repositoryIntro(this.org, project);
+    const previous = message.content ?? "";
+    const linkPrefix = `${intro.link}\n\n`;
+    const existingText = previous === intro.link ? "" : previous.startsWith(linkPrefix) ? previous.slice(linkPrefix.length) : previous;
+    const canAdd = !previous.includes(intro.link) || previous === intro.link || previous.startsWith(linkPrefix);
+    if (canAdd) {
+      const content = [intro.content, existingText].filter(Boolean).join("\n\n");
+      if (content === previous) {
+        if (Object.hasOwn(project, "description")) this.sql.exec("INSERT OR IGNORE INTO thread_intros VALUES (?)", id);
+        return;
+      }
+      if (content.length > 2000) return;
+      const edit = await fetch(webhook, {
+        ...options,
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
+      });
+      if (!edit.ok) throw new Error(`Updating the Discord starter returned HTTP ${edit.status}`);
+      const saved = await edit.json();
+      if (saved.id !== id || saved.content !== content) throw new Error("Discord did not confirm the starter description");
+    }
+    if (Object.hasOwn(project, "description")) {
+      this.sql.exec("INSERT OR IGNORE INTO thread_intros VALUES (?)", id);
+    }
+  }
+
   async reconcileTitles() {
     const result = { renamed: 0, skipped: 0, failed: 0 };
     if (!this.botToken || !/^\d+$/.test(this.forum ?? "")) return result;
@@ -502,15 +603,14 @@ export class ActivityFeed {
     const { threadName, message: payload } = metadata
       ? publicPresentation(name, content)
       : { threadName: name, message: { content } };
-    const webhook = new URL(this.webhook);
-    if (webhook.origin !== "https://discord.com" ||
-        !/^\/api\/webhooks\/\d+\/[\w-]+$/.test(webhook.pathname)) {
-      return new Response(null, { status: 503 });
-    }
-    webhook.search = "";
+    const webhook = discordWebhook(this.webhook);
+    if (!webhook) return new Response(null, { status: 503 });
     webhook.searchParams.set("wait", "true");
     const thread = this.sql.exec("SELECT id FROM threads WHERE repository = ?", repository).toArray()[0]?.id;
     if (thread) webhook.searchParams.set("thread_id", thread);
+    const intro = !thread && metadata
+      ? repositoryIntro(this.org, { ...metadata, name: metadata.name ?? name })
+      : null;
     const result = await fetch(webhook, {
       method: "POST",
       headers: {
@@ -519,6 +619,7 @@ export class ActivityFeed {
       },
       body: JSON.stringify({
         ...payload,
+        ...(intro && { content: [intro.content, payload.content].filter(Boolean).join("\n\n") }),
         allowed_mentions: { parse: [] },
         ...(!thread && { thread_name: threadName }),
       }),
@@ -548,7 +649,12 @@ export class ActivityFeed {
       return new Response("Discord thread ID unavailable", { status: 502 });
     }
     this.storage.transactionSync(() => {
-      if (!thread) this.sql.exec("INSERT INTO threads VALUES (?, ?)", repository, message.channel_id);
+      if (!thread) {
+        this.sql.exec("INSERT INTO threads VALUES (?, ?)", repository, message.channel_id);
+        if (intro && Object.hasOwn(metadata, "description")) {
+          this.sql.exec("INSERT OR IGNORE INTO thread_intros VALUES (?)", message.channel_id);
+        }
+      }
       const now = Date.now();
       this.recordDelivery(delivery, now);
       if (repository === workshop.repository) {
