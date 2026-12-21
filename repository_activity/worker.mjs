@@ -127,8 +127,11 @@ function eventUpdate(body, event, org) {
 
 export default {
   async scheduled(_controller, env) {
+    const feed = env.FEED.getByName("kolto-labs");
+    const recovery = await feed.fetch("https://repository.internal/drain", { method: "POST" });
+    if (!recovery.ok) throw new Error("Repository activity queue recovery failed");
     if (!env.DISCORD_BOT_TOKEN || !env.DISCORD_ACTIVITY_FORUM) return;
-    const response = await env.FEED.getByName("kolto-labs").fetch("https://repository.internal/titles", {
+    const response = await feed.fetch("https://repository.internal/titles", {
       method: "POST",
     });
     if (!response.ok) throw new Error("Repository thread title reconciliation failed");
@@ -200,6 +203,10 @@ export class ActivityFeed {
       const result = await this.reconcileTitles();
       return Response.json(result, { status: result.failed ? 502 : 200 });
     }
+    if (request.method === "POST" && new URL(request.url).pathname === "/drain") {
+      await this.alarm();
+      return success();
+    }
     const update = await request.json();
     try {
       return await this.serialize(() => this.accept(update));
@@ -227,7 +234,11 @@ export class ActivityFeed {
     const privateReady = clue ? Math.max(clue.ready_at, this.nextPrivatePostTime()) : Infinity;
     const ready = Math.min(next ?? Infinity, privateReady);
     if (Number.isFinite(ready)) {
-      await this.storage.setAlarm(Math.max(Date.now() + 1000, ready));
+      const target = Math.max(Date.now() + 1000, ready);
+      const scheduled = await this.storage.getAlarm();
+      if (scheduled === null || scheduled <= Date.now() || scheduled > target) {
+        await this.storage.setAlarm(target);
+      }
     }
   }
 
@@ -266,11 +277,15 @@ export class ActivityFeed {
   async publicRepository(update) {
     if (update.repository === excludedRepository) return null;
     const path = update.name ? `repos/${this.org}/${update.name}` : `repositories/${update.repository}`;
-    const response = await fetch(`https://api.github.com/${path}`, {
+    const get = path => fetch(`https://api.github.com/${path}`, {
       headers: { "accept": "application/vnd.github+json", "user-agent": "Kolto Labs activity relay" },
       redirect: "manual",
       signal: AbortSignal.timeout(5000),
     });
+    let response = await get(path);
+    if (update.name && [301, 302, 404].includes(response.status)) {
+      response = await get(`repositories/${update.repository}`);
+    }
     if ([301, 302, 404, 410, 451].includes(response.status)) return null;
     if (!response.ok) {
       throw new DeliveryError(
@@ -381,6 +396,7 @@ export class ActivityFeed {
       const code = Number.isSafeInteger(failure?.code) ? ` (Discord code ${failure.code})` : "";
       if (thread && failure?.code === 10003) {
         this.sql.exec("DELETE FROM threads WHERE repository = ?", repository);
+        return this.publish({ delivery, repository, name, content }, metadata);
       }
       console.warn(`Discord webhook returned HTTP ${result.status}${code}`);
       if (result.status === 429 && !result.headers.has("retry-after") &&

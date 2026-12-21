@@ -11,6 +11,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   const threeDays = 3 * 24 * 60 * 60 * 1000;
   t.mock.method(Date, "now", () => now);
   let rejectDiscord = false;
+  let deletedThread;
   let githubReset = 0;
   const publicIds = { example: 10, second: 11, "example-renamed": 10 };
   t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -25,6 +26,9 @@ test("queues each public merge, reuses repository threads, and keeps private upd
       const id = publicIds[new URL(url).pathname.split("/").at(-1)];
       return id ? Response.json({ id, stargazers_count: id === 10 ? 1 : 0, visibility: "public", private: false, owner: { login: "kolto-labs" } }) :
         new Response(null, { status: 404 });
+    }
+    if (new URL(url).searchParams.get("thread_id") === deletedThread) {
+      return Response.json({ code: 10003 }, { status: 404 });
     }
     if (rejectDiscord) return Response.json({ retry_after: 2.25 }, { status: 429 });
     messages.push({ url: new URL(url), ...JSON.parse(init.body) });
@@ -188,6 +192,22 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal((await deliver(publicRepo, { number: 52, title: "@everyone", markdown: "" })).status, 202);
   await fire();
   assert.equal(messages.at(-1).embeds[0].title, "View PR #52 on GitHub");
+  // A new merge recreates a deleted project thread in the same alarm.
+  deletedThread = "101";
+  assert.equal((await deliver(publicRepo, { number: 60 })).status, 202);
+  await fire();
+  assert.equal(messages.at(-1).thread_name, "📦 example");
+  const replacement = String(100 + messages.length);
+  assert.equal((await deliver(publicRepo, { number: 61 })).status, 202);
+  await fire();
+  assert.equal(messages.at(-1).url.searchParams.get("thread_id"), replacement);
+
+  // The cron can drain an eligible item even if its alarm was lost.
+  assert.equal((await deliver(second, { number: 62 })).status, 202);
+  alarmTime = null;
+  await worker.scheduled(null, env);
+  assert.match(messages.at(-1).embeds[0].url, /pull\/62$/);
+
 });
 
 test("reconciles an existing project title as the bot and leaves foreign and private threads alone", async t => {
