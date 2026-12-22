@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kolto-bot-kit"
+version = "0.1.0"
+description = "Kolto Labs adapters for the reusable Discord agent framework"
+requires-python = ">=3.11"
+dependencies = ["discord-agent-framework>=0.1.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
