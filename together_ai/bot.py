@@ -50,6 +50,22 @@ def has_image_attachment(message):
     )
 
 
+def publicly_readable(channel, guild):
+    """Return whether the default member can read a channel or its thread.
+
+    Discord delivers thread messages through the same gateway event as text
+    channels. Treating only ``TextChannel`` as public silently disabled ambient
+    participation in public forum/news threads. Permission checks stay on the
+    actual channel, so private threads remain excluded.
+    """
+    if not channel or not guild:
+        return False
+    try:
+        return bool(channel.permissions_for(guild.default_role).view_channel)
+    except (AttributeError, TypeError):
+        return False
+
+
 async def attachment_image_parts(message, budget):
     """Read image bytes from Discord attachments within a shared request budget."""
     parts = []
@@ -890,10 +906,7 @@ class Together(discord.Client):
             and isinstance(message.reference.resolved, discord.Message)
             and message.reference.resolved.author.id == self.user.id
         )
-        public_channel = (
-            isinstance(message.channel, discord.TextChannel)
-            and message.channel.permissions_for(message.guild.default_role).view_channel
-        )
+        public_channel = publicly_readable(message.channel, message.guild)
         directed = in_thread or self.user in message.mentions or replied
         if not directed and not public_channel and not in_thread:
             return
@@ -937,10 +950,13 @@ class Together(discord.Client):
         if pending:
             pending.cancel()
         addressed_elsewhere = any(user.id != self.user.id for user in message.mentions)
+        activation = self.config.get("activation", {})
+        question_words = activation.get(
+            "question_words",
+            "why|how|what|who|help|explain|suggest|write|make|build|generate|ideas|thoughts|reply|tell|show|find|check|create",
+        )
         eligible = "?" in message.content or re.search(
-            r"\b(why|how|what|who|help|explain|suggest|write|make|build|generate|ideas|thoughts|reply|tell|show|find|check|create)\b",
-            message.content,
-            re.I,
+            rf"\b({question_words})\b", message.content, re.I,
         )
         if settings["level"] == "balanced":
             eligible = eligible or (
@@ -955,8 +971,9 @@ class Together(discord.Client):
             eligible = eligible or len(message.content.split()) >= 8
         if (
             settings["level"] == "off"
+            or activation.get("enabled", True) is False
             or addressed_elsewhere
-            or (not pending and not eligible)
+            or not eligible
         ):
             return
 
