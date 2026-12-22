@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import worker, { ActivityFeed } from "./worker.mjs";
+import worker, { ActivityFeed, eventUpdate } from "./worker.mjs";
 
 test("queues each public merge, reuses repository threads, and keeps private updates anonymous", async t => {
   const messages = [];
@@ -95,7 +95,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal((await deliver({ ...publicRepo, visibility: "internal" })).status, 204);
   assert.equal((await deliver({ ...publicRepo, owner: { login: "someone-else" } })).status, 204);
   assert.equal((await deliver(publicRepo, { event: "push" })).status, 204);
-  assert.equal((await deliver(publicRepo, { action: "opened" })).status, 204);
+  assert.equal((await deliver(publicRepo, { action: "synchronize" })).status, 204);
   assert.equal((await deliver(publicRepo, { merged: false })).status, 204);
   assert.equal((await deliver({ ...publicRepo, id: 1486314273, name: "ModSync.rs" })).status, 204);
   assert.equal(feeds.size, 0);
@@ -111,7 +111,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   }
   await fire();
   assert.equal(messages.length, 1);
-  assert.equal(messages[0].thread_name, "📦 example");
+  assert.equal(messages[0].thread_name, "📦 example · PRs");
   assert.equal(messages[0].embeds[0].title, note);
   assert.equal(messages[0].embeds[0].description, undefined);
   assert.equal(messages[0].embeds[0].footer, undefined);
@@ -134,10 +134,10 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.match(messages[1].embeds[0].title, /Simplify setup/);
   assert.match(messages[1].embeds[0].url, /pull\/43$/);
   assert.equal(messages[1].embeds[0].footer, undefined);
-  assert.equal(messages[1].thread_name, "📦 second");
+  assert.equal(messages[1].thread_name, "📦 second · PRs");
   await fire();
   assert.equal(messages.length, 3);
-  assert.match(messages[2].embeds[0].title, /^Improve setup$/);
+  assert.match(messages[2].embeds[0].title, /^Improve setup \(merged\)$/);
   assert.match(messages[2].embeds[0].url, /pull\/42$/);
   assert.equal(messages[2].url.searchParams.get("thread_id"), "102");
 
@@ -196,7 +196,7 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   deletedThread = "101";
   assert.equal((await deliver(publicRepo, { number: 60 })).status, 202);
   await fire();
-  assert.equal(messages.at(-1).thread_name, "📦 example");
+  assert.equal(messages.at(-1).thread_name, "📦 example · PRs");
   const replacement = String(100 + messages.length);
   assert.equal((await deliver(publicRepo, { number: 61 })).status, 202);
   await fire();
@@ -234,16 +234,38 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
     });
   });
   const feed = new ActivityFeed({ storage: {
-    sql: { exec: (query, ...parameters) => ({
-      toArray: () => db.prepare(query).all(...parameters),
-    }) },
+    sql: { exec: (query, ...parameters) => {
+      const statement = db.prepare(query);
+      const rows = statement.all(...parameters);
+      return { toArray: () => rows };
+    } },
     transactionSync: action => action(),
   } }, {
     GITHUB_ORG: "kolto-labs", DISCORD_ACTIVITY_FORUM: "999", DISCORD_BOT_TOKEN: "test-bot",
   });
   assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 2, failed: 0 });
-  assert.equal(savedName, "🧰 KotOR MCP · Modding tools");
+  assert.equal(savedName, "🧰 KotOR MCP · PRs");
   assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 3, failed: 0 });
   assert.equal(calls.filter(([, method]) => method === "PATCH").length, 1);
   assert.ok(!calls.some(([url]) => url.endsWith("/100") || url.endsWith("/103")));
+});
+
+test("routes public GitHub activity into separate project lanes", () => {
+  const repo = { id: 10, name: "bioware-formats", private: false, visibility: "public", owner: { login: "kolto-labs" } };
+  const bug = eventUpdate({ repository: repo, action: "opened", number: 7, issue: {
+    number: 7, title: "Crash while loading a room", body: "The room loader crashes on a valid layout.",
+    labels: [{ name: "bug" }],
+  } }, "issues", "kolto-labs");
+  assert.equal(bug.lane, "bugs");
+  assert.match(bug.content, /issues\/7>$/);
+  const discussion = eventUpdate({ repository: repo, action: "created", discussion: {
+    number: 8, title: "How should room kits be shared?", body: "I want to compare two authoring workflows.",
+  } }, "discussion", "kolto-labs");
+  assert.equal(discussion.lane, "discussion");
+  assert.match(discussion.content, /discussions\/8>$/);
+  const pr = eventUpdate({ repository: repo, action: "opened", number: 9, pull_request: {
+    title: "feat: add room kit export", body: "A new workflow is ready.", merged: false,
+  } }, "pull_request", "kolto-labs");
+  assert.equal(pr.lane, "prs");
+  assert.match(pr.content, /pull\/9>$/);
 });
