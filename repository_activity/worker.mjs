@@ -5,14 +5,22 @@ const maximumPayloadSize = 25 * 1024 * 1024;
 const hour = 60 * 60 * 1000;
 const privateCooldown = 48 * hour;
 const suppressNotifications = 1 << 12; // Discord SUPPRESS_NOTIFICATIONS.
-const excludedRepository = 1486314273;
 const workshop = { repository: 0, name: "Workshop notes" };
 
 const discordUserAgent = "DiscordBot (https://github.com/kolto-labs, 1.0)";
 
 const projects = new Map([
   ["kotor-mcp", { icon: "🧰", title: "KotOR MCP", topic: "Modding tools", color: 0x3BAA96 }],
-  ["bioware-formats", { icon: "🧩", title: "BioWare Formats", topic: "Game file libraries", color: 0x8066CC }],
+  // This is a shared implementation repository. Keep it visible under the
+  // KotOR MCP project instead of creating a separate end-user category.
+  ["bioware-formats", { icon: "🧩", title: "KotOR MCP · BioWare Formats", topic: "Game file libraries", color: 0x8066CC }],
+  ["modsync.rs", { icon: "📥", title: "ModSync", topic: "Mod installation", color: 0x4789D6 }],
+]);
+
+const lanes = new Map([
+  ["prs", "PRs"],
+  ["bugs", "Bugs"],
+  ["discussion", "Discussion"],
 ]);
 
 function inferProjectIcon(name, metadata) {
@@ -48,11 +56,12 @@ function truncateCodePoints(text, max) {
   return chars.slice(0, max - 1).join("").trimEnd() + "…";
 }
 
-function projectHeading(name, metadata = null) {
+function projectHeading(name, lane = "prs", metadata = null) {
   const curated = projects.get(String(name ?? "").toLowerCase());
   const project = curated ?? { icon: inferProjectIcon(name, metadata), title: name, color: 0x5575B7 };
   const heading = `${project.icon} ${project.title}`;
-  const base = project.topic ? `${heading} · ${project.topic}` : heading;
+  const laneName = lanes.get(lane) ?? lanes.get("discussion");
+  const base = `${heading} · ${laneName}`;
   const badges = [];
   const stars = compactCount(metadata?.stargazers_count);
   if (stars) badges.push(`⭐ ${stars}`);
@@ -66,11 +75,15 @@ function projectHeading(name, metadata = null) {
 }
 
 function publicPullRequestNumber(content) {
-  const number = Number(content.match(/\n\nSee the change · <https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)>$/)?.[1]);
+  const link = content.match(/\n\nSee the change · <https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)>$/);
+  if (!link) return null;
+  if (/\((?:opened|reopened|pre-merge validation)\)$/.test(content.slice(0, link.index).trim())) return null;
+  const number = Number(link[1]);
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
 function changeIcon(copy) {
+  if (/\(pre-merge validation\)$/i.test(copy)) return "✅";
   if (/\b(?:animat\w*|animation clips?)\b/i.test(copy)) return "🎞️";
   if (/\b(?:mesh(?:es)?|collision|walkmesh)\b/i.test(copy)) return "🧱";
   if (/\b(?:textures?|particles?|fog)\b/i.test(copy)) return "🎨";
@@ -112,20 +125,21 @@ function discordWebhook(value) {
   return url;
 }
 
-function publicPresentation(name, content, metadata = null) {
-  const { threadName } = projectHeading(name, metadata);
-  const link = content.match(/\n\nSee the change · <(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+))>$/);
+function publicPresentation(name, lane, content, metadata = null) {
+  const { threadName } = projectHeading(name, lane, metadata);
+  const link = content.match(/\n\nSee the change · <(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(pull|issues|discussions)\/(\d+))>$/);
   if (!link) return { threadName, message: { content } };
+  const kindLabel = link[2] === "issues" ? "Issue" : link[2] === "discussions" ? "Discussion" : "PR";
   const summary = content.slice(0, link.index);
   // A queued update from the previous release can still contain the old wrapper.
   const legacyTitle = summary.match(/^A new change landed in [\w.-]+: “(.+)”\.$/)?.[1];
   const legacyFallback = /^A new change landed in [\w.-]+\. Follow the link to see what it makes possible\.$/;
   const copy = legacyTitle ? cleanPullRequestTitle(legacyTitle) : legacyFallback.test(summary) ? "" : summary;
   const words = copy.length > 240 ? copy.slice(0, 237).replace(/\s+\S*$/, "").trim() + "…" : copy;
-  const text = words ? `${changeIcon(words)} ${words}` : `🔎 PR #${link[2]} was merged.`;
+  const text = words ? `${changeIcon(words)} ${words}` : `🔎 ${kindLabel} #${link[3]} updated.`;
   const context = copy.length <= 120 ? shortContext(copy) : undefined;
   return { threadName, message: {
-    content: [text, context, `[PR #${link[2]} on GitHub](<${link[1]}>)`].filter(Boolean).join("\n"),
+    content: [text, context, `[${kindLabel} #${link[3]} on GitHub](<${link[1]}>)`].filter(Boolean).join("\n"),
   } };
 }
 
@@ -257,28 +271,84 @@ function publicTitle(title) {
 
 function eventUpdate(body, event, org) {
   const repo = body.repository;
-  if (repo?.id === excludedRepository) return;
   const pullRequest = body.pull_request;
-  if (repo?.owner?.login?.toLowerCase() !== org || event !== "pull_request" ||
-      body.action !== "closed" || pullRequest?.merged !== true) return;
+  if (repo?.owner?.login?.toLowerCase() !== org) return;
 
-  if (repo.private === true && repo.visibility === "private") {
+  if (event === "workflow_run") {
+    const run = body.workflow_run;
+    if (body.action !== "completed" || run?.conclusion !== "success" ||
+        repo.private !== false || repo.visibility !== "public" ||
+        !Number.isSafeInteger(repo.id) || repo.id < 1 || !/^[\w.-]{1,100}$/.test(repo.name ?? "") ||
+        /^\.{1,2}$/.test(repo.name)) return;
+    const pr = (Array.isArray(run.pull_requests) ? run.pull_requests : [])
+      .find(item => Number.isSafeInteger(item?.number) && item.number > 0);
+    if (!pr) return;
+    const workflowName = publicTitle(run.name) ?? "CI";
+    const sha = /^[0-9a-f]{7,40}$/i.test(run.head_sha ?? "") ? run.head_sha.slice(0, 7) : "";
+    const target = sha ? `PR #${pr.number} (${sha})` : `PR #${pr.number}`;
+    const note = `${workflowName} passed on ${target} (pre-merge validation)`;
+    return {
+      repository: repo.id,
+      name: repo.name,
+      lane: "prs",
+      content: `${note}\n\nSee the change · <https://github.com/${org}/${repo.name}/pull/${pr.number}>`,
+    };
+  }
+
+  if (event === "pull_request" && body.action === "closed" && pullRequest?.merged === true &&
+      repo.private === true && repo.visibility === "private") {
     const clues = (Array.isArray(pullRequest.labels) ? pullRequest.labels : [])
       .filter(label => Object.hasOwn(workshopClues, label?.name));
     const content = clues.length === 1 ? workshopClues[clues[0].name] : privateActivity;
     return { ...workshop, content };
   }
 
+  const number = body.number ?? (body.issue?.number ?? body.discussion?.number);
   if (repo.private !== false || repo.visibility !== "public" ||
       !Number.isSafeInteger(repo.id) || repo.id < 1 || !/^[\w.-]{1,100}$/.test(repo.name ?? "") ||
-      /^\.{1,2}$/.test(repo.name) || !Number.isSafeInteger(body.number) || body.number < 1) return;
+      /^\.{1,2}$/.test(repo.name) || !Number.isSafeInteger(number) || number < 1) return;
 
-  const title = publicTitle(pullRequest.title);
-  const note = impactNote(pullRequest.body) ?? authorSummary(pullRequest.body) ?? (title ? cleanPullRequestTitle(title) : "");
+  let lane;
+  let title;
+  let markdown;
+  let actionLabel;
+  if (event === "pull_request" && ["opened", "reopened"].includes(body.action)) {
+    lane = "prs";
+    title = publicTitle(pullRequest.title);
+    markdown = pullRequest.body;
+    actionLabel = body.action === "opened" ? "opened" : "reopened";
+  } else if (event === "pull_request" && body.action === "closed" && pullRequest?.merged === true) {
+    lane = "prs";
+    title = publicTitle(pullRequest.title);
+    markdown = pullRequest.body;
+    actionLabel = "merged";
+  } else if (event === "issues" && ["opened", "reopened", "closed"].includes(body.action)) {
+    const issue = body.issue;
+    if (!issue || issue.pull_request) return;
+    const isBug = Array.isArray(issue.labels) && issue.labels.some(label =>
+      /^(bug|defect|regression)$/i.test(label?.name ?? ""));
+    lane = isBug ? "bugs" : "discussion";
+    title = publicTitle(issue.title);
+    markdown = issue.body;
+    actionLabel = body.action;
+  } else if (event === "discussion" && body.action === "created") {
+    const discussion = body.discussion;
+    if (!discussion) return;
+    lane = "discussion";
+    title = publicTitle(discussion.title);
+    markdown = discussion.body;
+    actionLabel = "opened";
+  } else {
+    return;
+  }
+  const note = impactNote(markdown) ?? authorSummary(markdown) ??
+    (title ? `${cleanPullRequestTitle(title)} (${actionLabel})` : "");
+  const path = event === "issues" ? "issues" : event === "discussion" ? "discussions" : "pull";
   return {
     repository: repo.id,
     name: repo.name,
-    content: `${note}\n\nSee the change · <https://github.com/${org}/${repo.name}/pull/${body.number}>`,
+    lane,
+    content: `${note}\n\nSee the change · <https://github.com/${org}/${repo.name}/${path}/${number}>`,
   };
 }
 
@@ -356,16 +426,33 @@ export class ActivityFeed {
       }
       this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS public_receipts_pull ON public_receipts (repository, pull_number)");
     });
-    this.sql.exec("CREATE TABLE IF NOT EXISTS threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
+    const threadColumns = this.sql.exec("PRAGMA table_info(threads)").toArray();
+    if (!threadColumns.length) {
+      this.sql.exec("CREATE TABLE threads (repository INTEGER NOT NULL, lane TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(repository, lane))");
+    } else if (!threadColumns.some(column => column.name === "lane")) {
+      this.storage.transactionSync(() => {
+        this.sql.exec("ALTER TABLE threads RENAME TO threads_legacy");
+        this.sql.exec("CREATE TABLE threads (repository INTEGER NOT NULL, lane TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(repository, lane))");
+        this.sql.exec("INSERT INTO threads SELECT repository, 'prs', id FROM threads_legacy");
+        this.sql.exec("DROP TABLE threads_legacy");
+      });
+    }
     this.sql.exec("CREATE TABLE IF NOT EXISTS thread_intros (id TEXT PRIMARY KEY)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS cadence (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sent_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS pending_clue (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), delivery TEXT NOT NULL, content TEXT NOT NULL, ready_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS posted_clues (content TEXT PRIMARY KEY)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS github_backoff (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), retry_at INTEGER NOT NULL)");
     this.storage.transactionSync(() => {
-      this.sql.exec("CREATE TABLE IF NOT EXISTS public_queue (delivery TEXT PRIMARY KEY, repository INTEGER NOT NULL, name TEXT NOT NULL, content TEXT NOT NULL, first_at INTEGER NOT NULL, ready_at INTEGER NOT NULL)");
-      if (!this.sql.exec("PRAGMA table_info(public_queue)").toArray().some(column => column.name === "last_error")) {
-        this.sql.exec("ALTER TABLE public_queue ADD COLUMN last_error TEXT");
+      const queueColumns = this.sql.exec("PRAGMA table_info(public_queue)").toArray();
+      if (!queueColumns.length) {
+        this.sql.exec("CREATE TABLE public_queue (delivery TEXT PRIMARY KEY, repository INTEGER NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL DEFAULT 'prs', content TEXT NOT NULL, first_at INTEGER NOT NULL, ready_at INTEGER NOT NULL, last_error TEXT)");
+      } else {
+        if (!queueColumns.some(column => column.name === "lane")) {
+          this.sql.exec("ALTER TABLE public_queue ADD COLUMN lane TEXT NOT NULL DEFAULT 'prs'");
+        }
+        if (!queueColumns.some(column => column.name === "last_error")) {
+          this.sql.exec("ALTER TABLE public_queue ADD COLUMN last_error TEXT");
+        }
       }
       if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'pending_public' AND type = 'table'").toArray().length) {
         this.sql.exec(`INSERT OR IGNORE INTO public_queue (delivery, repository, name, content, first_at, ready_at)
@@ -450,9 +537,9 @@ export class ActivityFeed {
   }
 
   async accept(update) {
-    const { delivery, repository, name, content } = update;
+    const { delivery, repository, name, lane = "prs", content } = update;
     const threadId = repository !== workshop.repository &&
-      this.sql.exec("SELECT id FROM threads WHERE repository = ?", repository).toArray()[0]?.id;
+      this.sql.exec("SELECT id FROM threads WHERE repository = ? AND lane = ?", repository, lane).toArray()[0]?.id;
     const introPresent = threadId && this.sql.exec("SELECT 1 FROM thread_intros WHERE id = ?", threadId).toArray().length;
     if (threadId && !introPresent && this.state.waitUntil) {
       this.state.waitUntil(this.serialize(() => this.backfillIntro(repository, threadId, name)).catch(() => {
@@ -502,8 +589,8 @@ export class ActivityFeed {
     }
 
     this.storage.transactionSync(() => {
-      this.sql.exec("INSERT OR IGNORE INTO public_queue (delivery, repository, name, content, first_at, ready_at) VALUES (?, ?, ?, ?, ?, ?)",
-        delivery, repository, name, content, now, now);
+      this.sql.exec("INSERT OR IGNORE INTO public_queue (delivery, repository, name, lane, content, first_at, ready_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        delivery, repository, name, lane, content, now, now);
       this.recordDelivery(delivery, now);
     });
     await this.schedule();
@@ -511,7 +598,6 @@ export class ActivityFeed {
   }
 
   async publicRepository(update) {
-    if (update.repository === excludedRepository) return null;
     const now = Date.now();
     const retryAt = this.sql.exec("SELECT retry_at FROM github_backoff WHERE singleton = 1").toArray()[0]?.retry_at;
     if (retryAt > now) {
@@ -548,7 +634,7 @@ export class ActivityFeed {
   }
 
   async backfillSummary(update, receipt) {
-    if (update.repository === excludedRepository || update.repository === workshop.repository ||
+    if (update.repository === workshop.repository ||
         !/^\d+$/.test(receipt.thread) || !/^\d+$/.test(receipt.message)) return;
     const webhook = discordWebhook(this.webhook);
     if (!webhook) return;
@@ -566,7 +652,7 @@ export class ActivityFeed {
     if (current.embeds?.length !== 1 || (embed.url !== link && !embed.description?.includes(`(${link})`))) return;
     if (!await this.publicRepository(update)) return;
 
-    const summary = publicPresentation(update.name, update.content).message.content;
+    const summary = publicPresentation(update.name, update.lane ?? "prs", update.content).message.content;
     const content = [current.content, summary].filter(Boolean).join("\n\n");
     if (content.length > 2000) return;
     const changed = await fetch(webhook, {
@@ -583,10 +669,10 @@ export class ActivityFeed {
   }
 
   async backfillIntro(repository, id, name) {
-    if (repository === excludedRepository || !/^\d+$/.test(id ?? "") ||
+    if (!/^\d+$/.test(id ?? "") ||
         this.sql.exec("SELECT 1 FROM thread_intros WHERE id = ?", id).toArray().length) return;
     // An old receipt can refer to a thread that has since been replaced.
-    if (this.sql.exec("SELECT id FROM threads WHERE repository = ?", repository).toArray()[0]?.id !== id) return;
+    if (!this.sql.exec("SELECT 1 FROM threads WHERE repository = ? AND id = ?", repository, id).toArray().length) return;
     const webhook = discordWebhook(this.webhook);
     if (!webhook) return;
     webhook.pathname += `/messages/${id}`;
@@ -643,17 +729,16 @@ export class ActivityFeed {
     const result = { renamed: 0, skipped: 0, failed: 0 };
     if (!this.botToken || !/^\d+$/.test(this.forum ?? "")) return result;
     const threads = this.sql.exec(
-      "SELECT repository, id FROM threads WHERE repository > 0 AND repository != ?",
-      excludedRepository,
+      "SELECT repository, lane, id FROM threads WHERE repository > 0",
     ).toArray();
-    for (const { repository, id } of threads) {
+    for (const { repository, lane, id } of threads) {
       try {
         const project = await this.publicRepository({ repository });
         if (!project?.name || !/^\d+$/.test(id)) {
           result.skipped++;
           continue;
         }
-        const title = projectHeading(project.name, project).threadName;
+        const title = projectHeading(project.name, lane, project).threadName;
         const url = `https://discord.com/api/v10/channels/${id}`;
         const send = options => fetch(url, {
           ...options,
@@ -728,14 +813,14 @@ export class ActivityFeed {
     });
   }
 
-  async publish({ delivery, repository, name, content }, metadata) {
+  async publish({ delivery, repository, name, lane = "prs", content }, metadata) {
     const { threadName, message: payload } = metadata
-      ? publicPresentation(name, content, metadata)
+      ? publicPresentation(name, lane, content, metadata)
       : { threadName: name, message: { content } };
     const webhook = discordWebhook(this.webhook);
     if (!webhook) return new Response(null, { status: 503 });
     webhook.searchParams.set("wait", "true");
-    const thread = this.sql.exec("SELECT id FROM threads WHERE repository = ?", repository).toArray()[0]?.id;
+    const thread = this.sql.exec("SELECT id FROM threads WHERE repository = ? AND lane = ?", repository, lane).toArray()[0]?.id;
     if (thread) webhook.searchParams.set("thread_id", thread);
     const intro = !thread && metadata
       ? repositoryIntro(this.org, { ...metadata, name: metadata.name ?? name })
@@ -760,8 +845,8 @@ export class ActivityFeed {
       const failure = await result.json().catch(() => null);
       const code = Number.isSafeInteger(failure?.code) ? ` (Discord code ${failure.code})` : "";
       if (thread && failure?.code === 10003) {
-        this.sql.exec("DELETE FROM threads WHERE repository = ?", repository);
-        return this.publish({ delivery, repository, name, content }, metadata);
+        this.sql.exec("DELETE FROM threads WHERE repository = ? AND lane = ?", repository, lane);
+        return this.publish({ delivery, repository, name, lane, content }, metadata);
       }
       console.warn(`Discord webhook returned HTTP ${result.status}${code}`);
       if (result.status === 429 && !result.headers.has("retry-after") &&
@@ -780,7 +865,7 @@ export class ActivityFeed {
     }
     this.storage.transactionSync(() => {
       if (!thread) {
-        this.sql.exec("INSERT INTO threads VALUES (?, ?)", repository, message.channel_id);
+        this.sql.exec("INSERT INTO threads VALUES (?, ?, ?)", repository, lane, message.channel_id);
         if (intro && Object.hasOwn(metadata, "description")) {
           this.sql.exec("INSERT OR IGNORE INTO thread_intros VALUES (?)", message.channel_id);
         }
@@ -809,3 +894,5 @@ export class ActivityFeed {
     this.sql.exec("INSERT INTO deliveries (id, sent_at) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET sent_at = excluded.sent_at", delivery, now);
   }
 }
+
+export { eventUpdate, publicPresentation, publicPullRequestNumber };
