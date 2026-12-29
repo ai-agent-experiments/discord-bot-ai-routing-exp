@@ -6,6 +6,13 @@ Run `python -m bot_hub --config /absolute/private/hub.json`, or use `bot-hub.ser
 
 The dashboard shows live connection state, conversation history, model and tool activity, maintenance proposals, prediction feedback and session exports. Activity charts reflect recorded events. Existing conversation and maintenance SQLite history is reused. New telemetry is retained in the hub database. Source archives and the private learning index stay outside the repository.
 
+## Repository activity in Discord
+
+The [repository activity Worker](repository_activity/README.md) takes signed
+GitHub merge webhooks and puts each public PR announcement in its project’s
+forum thread. A forum-scoped Discord bot keeps existing project titles in sync.
+The Worker deploys separately from the chat supervisor.
+
 ## Cleanup, projects and automatic thread names
 
 Both Discord identities expose `/status`, `/cleanup` and `/projects`. Status includes a cleanup button. A server administrator can review a snapshot, then confirm clearing its server messages and managed AI threads. The snapshot includes members’ messages. Newer conversation activity is preserved. The dashboard exposes the same review and execution controls to its authenticated operator. Dry-run instances retain preview behavior.
