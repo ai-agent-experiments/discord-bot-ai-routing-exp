@@ -456,7 +456,13 @@ export class ActivityFeed {
     this.sql.exec("CREATE TABLE IF NOT EXISTS pending_clue (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), delivery TEXT NOT NULL, content TEXT NOT NULL, ready_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS posted_clues (content TEXT PRIMARY KEY)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS github_backoff (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), retry_at INTEGER NOT NULL)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS reconcile_status (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), ran_at INTEGER NOT NULL, renamed INTEGER NOT NULL, matched INTEGER NOT NULL, skipped INTEGER NOT NULL, failed INTEGER NOT NULL, threads_json TEXT NOT NULL)");
+    this.storage.transactionSync(() => {
+      this.sql.exec("CREATE TABLE IF NOT EXISTS reconcile_status (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), ran_at INTEGER NOT NULL, renamed INTEGER NOT NULL, matched INTEGER NOT NULL, skipped INTEGER NOT NULL, failed INTEGER NOT NULL, threads_json TEXT NOT NULL, last_error TEXT)");
+      const statusColumns = this.sql.exec("PRAGMA table_info(reconcile_status)").toArray();
+      if (!statusColumns.some(column => column.name === "last_error")) {
+        this.sql.exec("ALTER TABLE reconcile_status ADD COLUMN last_error TEXT");
+      }
+    });
     this.storage.transactionSync(() => {
       const queueColumns = this.sql.exec("PRAGMA table_info(public_queue)").toArray();
       if (!queueColumns.length) {
@@ -480,7 +486,7 @@ export class ActivityFeed {
   async fetch(request) {
     if (request.method === "GET" && new URL(request.url).pathname === "/status") {
       const row = this.sql.exec(
-        "SELECT ran_at, renamed, matched, skipped, failed, threads_json FROM reconcile_status WHERE singleton = 1",
+        "SELECT ran_at, renamed, matched, skipped, failed, threads_json, last_error FROM reconcile_status WHERE singleton = 1",
       ).toArray()[0];
       if (!row) return new Response(null, { status: 204, headers: { "X-Kolto-Title-Reconcile": "pending" } });
       let threads = [];
@@ -504,6 +510,7 @@ export class ActivityFeed {
             matched: row.matched,
             skipped: row.skipped,
             failed: row.failed,
+            ...(row.last_error ? { lastError: row.last_error } : {}),
           }),
           "X-Kolto-Title-Reconcile-Threads": threadsHeader,
         },
@@ -801,6 +808,7 @@ export class ActivityFeed {
   async reconcileTitles() {
     const result = { renamed: 0, matched: 0, skipped: 0, failed: 0 };
     const observed = [];
+    let lastError = null;
     if (!this.botToken || !/^\d+$/.test(this.forum ?? "")) return result;
     const threads = this.sql.exec(
       "SELECT repository, lane, id, name FROM threads WHERE repository > 0",
@@ -827,10 +835,10 @@ export class ActivityFeed {
           ...options,
           headers: {
             authorization: `Bot ${this.botToken}`,
-            "content-type": "application/json",
+            ...(options.body ? { "content-type": "application/json" } : {}),
             "user-agent": discordUserAgent,
           },
-          redirect: "error",
+          redirect: "manual",
           signal: AbortSignal.timeout(5000),
         });
         const response = await send({ method: "GET" });
@@ -839,11 +847,16 @@ export class ActivityFeed {
           continue;
         }
         if (response.status === 429) {
+          lastError = "Discord rate limited thread read";
           console.warn("Discord rate limited repository thread title reconciliation");
           result.failed++;
           break;
         }
-        if (!response.ok) throw new Error(`Discord read returned HTTP ${response.status}`);
+        if (!response.ok) {
+          const failure = await response.json().catch(() => null);
+          const code = Number.isSafeInteger(failure?.code) ? ` (Discord code ${failure.code})` : "";
+          throw new Error(`Discord read returned HTTP ${response.status}${code}`);
+        }
         const thread = await response.json();
         if (thread.id !== id || thread.parent_id !== this.forum || thread.type !== 11 ||
             thread.thread_metadata?.archived || thread.thread_metadata?.locked) {
@@ -857,23 +870,29 @@ export class ActivityFeed {
         }
         const updated = await send({ method: "PATCH", body: JSON.stringify({ name: title }) });
         if (updated.status === 429) {
+          lastError = "Discord rate limited thread rename";
           console.warn("Discord rate limited repository thread rename");
           result.failed++;
           break;
         }
-        if (!updated.ok) throw new Error(`Discord rename returned HTTP ${updated.status}`);
+        if (!updated.ok) {
+          const failure = await updated.json().catch(() => null);
+          const code = Number.isSafeInteger(failure?.code) ? ` (Discord code ${failure.code})` : "";
+          throw new Error(`Discord rename returned HTTP ${updated.status}${code}`);
+        }
         result.renamed++;
         observed.push({ id, name: title });
         console.log("Renamed public thread:", id, "->", title);
       } catch (error) {
         result.failed++;
-        const detail = error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, "[redacted]").slice(0, 140) : "unknown";
+        const detail = String(error?.message ?? error ?? "unknown").replace(/https?:\/\/\S+/g, "[redacted]").slice(0, 140);
+        lastError = detail;
         console.warn("Repository thread title reconciliation failed:", detail);
       }
     }
     this.sql.exec(
-      "INSERT OR REPLACE INTO reconcile_status (singleton, ran_at, renamed, matched, skipped, failed, threads_json) VALUES (1, ?, ?, ?, ?, ?, ?)",
-      Date.now(), result.renamed, result.matched, result.skipped, result.failed, JSON.stringify(observed),
+      "INSERT OR REPLACE INTO reconcile_status (singleton, ran_at, renamed, matched, skipped, failed, threads_json, last_error) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+      Date.now(), result.renamed, result.matched, result.skipped, result.failed, JSON.stringify(observed), lastError,
     );
     console.log("Repository thread title reconciliation:", JSON.stringify(result));
     return result;

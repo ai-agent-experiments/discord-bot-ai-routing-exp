@@ -355,6 +355,7 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
       return repo ? Response.json(repo) : new Response(null, { status: 404 });
     }
     assert.equal(options.headers.authorization, "Bot test-bot");
+    assert.equal(options.redirect, "manual");
     assert.match(options.headers["user-agent"], /^DiscordBot /);
     if (options.method === "PATCH") {
       assert.ok([101, 104, 106].includes(id));
