@@ -542,3 +542,72 @@ test("includes ModSync.rs and announces passing public PR workflow runs without 
   assert.equal(db.prepare("SELECT pull_number FROM public_receipts WHERE message = '601'").get().pull_number, null);
   assert.equal(db.prepare("SELECT pull_number FROM public_receipts WHERE message = '602'").get().pull_number, 38);
 });
+
+test("reconciles thread titles during GitHub API rate limits and even when intro updates fail", async t => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE threads (repository INTEGER NOT NULL, lane TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(repository, lane))");
+  db.exec("INSERT INTO threads VALUES (30, 'prs', '301')");
+  let renamedTo = null;
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    const target = new URL(url);
+    if (target.hostname === "api.github.com") {
+      return new Response(null, { status: 403, headers: {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(Math.ceil((Date.now() + 60000) / 1000)),
+      } });
+    }
+    if (target.hostname === "github.com" && target.pathname === "/kolto-labs/odynsscomp") {
+      return new Response(`<html><head>
+        <meta name="octolytics-dimension-repository_id" content="30" />
+        <meta name="octolytics-dimension-repository_nwo" content="kolto-labs/odynsscomp" />
+        <meta name="octolytics-dimension-repository_public" content="true" />
+      </head></html>`, { headers: { "content-type": "text/html" } });
+    }
+    if (target.pathname.includes("/webhooks/")) {
+      return Response.json({
+        id: "301",
+        channel_id: "301",
+        content: "**GitHub** · <https://github.com/kolto-labs/odynsscomp>",
+      });
+    }
+    if (options.method === "PATCH") {
+      renamedTo = JSON.parse(options.body).name;
+    }
+    return Response.json({ id: "301", type: 11, parent_id: "999", name: renamedTo ?? "📦 odynsscomp" });
+  });
+  const feed = new ActivityFeed({ storage: {
+    sql: { exec: (sql, ...args) => {
+      const rows = db.prepare(sql).all(...args);
+      return { toArray: () => rows };
+    } },
+    transactionSync: run => run(),
+    getAlarm: async () => null,
+    setAlarm: async () => {},
+  } }, {
+    GITHUB_ORG: "kolto-labs",
+    DISCORD_ACTIVITY_FORUM: "999",
+    DISCORD_BOT_TOKEN: "test-bot",
+    DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/local-test",
+  });
+  const calls = [];
+  const stubEnv = {
+    DISCORD_ACTIVITY_FORUM: "999",
+    DISCORD_BOT_TOKEN: "test-bot",
+    FEED: {
+      getByName() {
+        return {
+          async fetch(url, init) {
+            const path = new URL(url).pathname;
+            calls.push(path);
+            if (path === "/intros") return Response.json({ failed: 1 }, { status: 502 });
+            return feed.fetch(new Request(url, init));
+          },
+        };
+      },
+    },
+  };
+  await assert.rejects(() => worker.scheduled(null, stubEnv), /thread descriptions/);
+  assert.deepEqual(calls, ["/drain", "/intros", "/titles"]);
+  assert.equal(renamedTo, "⚙️ odynsscomp · PRs");
+  assert.equal(db.prepare("SELECT name FROM threads WHERE repository = 30 AND lane = 'prs'").get().name, "odynsscomp");
+});

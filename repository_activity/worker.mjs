@@ -355,15 +355,18 @@ function eventUpdate(body, event, org) {
 export default {
   async scheduled(_controller, env) {
     const feed = env.FEED.getByName("kolto-labs");
+    const failures = [];
     const recovery = await feed.fetch("https://repository.internal/drain", { method: "POST" });
-    if (!recovery.ok) throw new Error("Repository activity queue recovery failed");
+    if (!recovery.ok) failures.push("Repository activity queue recovery failed");
     const intros = await feed.fetch("https://repository.internal/intros", { method: "POST" });
-    if (!intros.ok) throw new Error("Repository thread descriptions could not all be updated");
-    if (!env.DISCORD_BOT_TOKEN || !env.DISCORD_ACTIVITY_FORUM) return;
-    const response = await feed.fetch("https://repository.internal/titles", {
-      method: "POST",
-    });
-    if (!response.ok) throw new Error("Repository thread title reconciliation failed");
+    if (!intros.ok) failures.push("Repository thread descriptions could not all be updated");
+    if (env.DISCORD_BOT_TOKEN && env.DISCORD_ACTIVITY_FORUM) {
+      const response = await feed.fetch("https://repository.internal/titles", {
+        method: "POST",
+      });
+      if (!response.ok) failures.push("Repository thread title reconciliation failed");
+    }
+    if (failures.length) throw new Error(failures.join("; "));
   },
 
   async fetch(request, env) {
@@ -428,14 +431,16 @@ export class ActivityFeed {
     });
     const threadColumns = this.sql.exec("PRAGMA table_info(threads)").toArray();
     if (!threadColumns.length) {
-      this.sql.exec("CREATE TABLE threads (repository INTEGER NOT NULL, lane TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(repository, lane))");
+      this.sql.exec("CREATE TABLE threads (repository INTEGER NOT NULL, lane TEXT NOT NULL, id TEXT NOT NULL, name TEXT, PRIMARY KEY(repository, lane))");
     } else if (!threadColumns.some(column => column.name === "lane")) {
       this.storage.transactionSync(() => {
         this.sql.exec("ALTER TABLE threads RENAME TO threads_legacy");
-        this.sql.exec("CREATE TABLE threads (repository INTEGER NOT NULL, lane TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(repository, lane))");
-        this.sql.exec("INSERT INTO threads SELECT repository, 'prs', id FROM threads_legacy");
+        this.sql.exec("CREATE TABLE threads (repository INTEGER NOT NULL, lane TEXT NOT NULL, id TEXT NOT NULL, name TEXT, PRIMARY KEY(repository, lane))");
+        this.sql.exec("INSERT INTO threads (repository, lane, id) SELECT repository, 'prs', id FROM threads_legacy");
         this.sql.exec("DROP TABLE threads_legacy");
       });
+    } else if (!threadColumns.some(column => column.name === "name")) {
+      this.sql.exec("ALTER TABLE threads ADD COLUMN name TEXT");
     }
     this.sql.exec("CREATE TABLE IF NOT EXISTS thread_intros (id TEXT PRIMARY KEY)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS cadence (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sent_at INTEGER NOT NULL)");
@@ -725,18 +730,53 @@ export class ActivityFeed {
     }
   }
 
+  async threadRepositoryName(id) {
+    if (!this.webhook || !/^\d+$/.test(id ?? "")) return null;
+    const webhook = discordWebhook(this.webhook);
+    if (!webhook) return null;
+    webhook.pathname += `/messages/${id}`;
+    webhook.searchParams.set("thread_id", id);
+    const response = await fetch(webhook, {
+      headers: { "user-agent": discordUserAgent },
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => null);
+    if (!response?.ok) return null;
+    const message = await response.json().catch(() => null);
+    if (!message || message.id !== id || message.channel_id !== id) return null;
+    const links = [
+      ...(message.embeds ?? []).map(embed => embed.url ?? ""),
+      ...(message.content ?? "").split(/[\s<>()\[\]]+/),
+    ];
+    for (const link of links) {
+      const parts = link.match(/^https:\/\/github\.com\/([\w.-]+)\/([\w.-]{1,100})(?:\/(?:pull|issues|discussions)\/\d+)?$/i);
+      if (parts?.[1].toLowerCase() === this.org && !/^\.{1,2}$/.test(parts[2])) {
+        return parts[2];
+      }
+    }
+    return null;
+  }
+
   async reconcileTitles() {
     const result = { renamed: 0, skipped: 0, failed: 0 };
     if (!this.botToken || !/^\d+$/.test(this.forum ?? "")) return result;
     const threads = this.sql.exec(
-      "SELECT repository, lane, id FROM threads WHERE repository > 0",
+      "SELECT repository, lane, id, name FROM threads WHERE repository > 0",
     ).toArray();
-    for (const { repository, lane, id } of threads) {
+    for (const { repository, lane, id, name } of threads) {
       try {
-        const project = await this.publicRepository({ repository });
-        if (!project?.name || !/^\d+$/.test(id)) {
+        if (!/^\d+$/.test(id)) {
           result.skipped++;
           continue;
+        }
+        const knownName = name || await this.threadRepositoryName(id);
+        const project = await this.publicRepository({ repository, name: knownName ?? undefined });
+        if (!project?.name) {
+          result.skipped++;
+          continue;
+        }
+        if (project.name !== name) {
+          this.sql.exec("UPDATE threads SET name = ? WHERE repository = ? AND lane = ?", project.name, repository, lane);
         }
         const title = projectHeading(project.name, lane, project).threadName;
         const url = `https://discord.com/api/v10/channels/${id}`;
@@ -781,6 +821,7 @@ export class ActivityFeed {
         console.warn("Repository thread title reconciliation failed:", detail);
       }
     }
+    console.log("Repository thread title reconciliation:", JSON.stringify(result));
     return result;
   }
 
@@ -864,11 +905,16 @@ export class ActivityFeed {
       return new Response("Discord thread ID unavailable", { status: 502 });
     }
     this.storage.transactionSync(() => {
+      const repoName = repository === workshop.repository ? null : (metadata?.name ?? name ?? null);
       if (!thread) {
-        this.sql.exec("INSERT INTO threads VALUES (?, ?, ?)", repository, lane, message.channel_id);
+        this.sql.exec("INSERT INTO threads (repository, lane, id, name) VALUES (?, ?, ?, ?)",
+          repository, lane, message.channel_id, repoName);
         if (intro && Object.hasOwn(metadata, "description")) {
           this.sql.exec("INSERT OR IGNORE INTO thread_intros VALUES (?)", message.channel_id);
         }
+      } else if (repoName) {
+        this.sql.exec("UPDATE threads SET name = ? WHERE repository = ? AND lane = ? AND (name IS NULL OR name != ?)",
+          repoName, repository, lane, repoName);
       }
       const now = Date.now();
       this.recordDelivery(delivery, now);
