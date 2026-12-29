@@ -5,7 +5,6 @@ const maximumPayloadSize = 25 * 1024 * 1024;
 const hour = 60 * 60 * 1000;
 const privateCooldown = 48 * hour;
 const suppressNotifications = 1 << 12; // Discord SUPPRESS_NOTIFICATIONS.
-const excludedRepository = 1486314273;
 const workshop = { repository: 0, name: "Workshop notes" };
 
 const discordUserAgent = "DiscordBot (https://github.com/kolto-labs, 1.0)";
@@ -15,6 +14,7 @@ const projects = new Map([
   // This is a shared implementation repository. Keep it visible under the
   // KotOR MCP project instead of creating a separate end-user category.
   ["bioware-formats", { icon: "🧩", title: "KotOR MCP · BioWare Formats", topic: "Game file libraries", color: 0x8066CC }],
+  ["modsync.rs", { icon: "📥", title: "ModSync", topic: "Mod installation", color: 0x4789D6 }],
 ]);
 
 const lanes = new Map([
@@ -77,12 +77,13 @@ function projectHeading(name, lane = "prs", metadata = null) {
 function publicPullRequestNumber(content) {
   const link = content.match(/\n\nSee the change · <https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)>$/);
   if (!link) return null;
-  if (/\((?:opened|reopened)\)$/.test(content.slice(0, link.index).trim())) return null;
+  if (/\((?:opened|reopened|pre-merge validation)\)$/.test(content.slice(0, link.index).trim())) return null;
   const number = Number(link[1]);
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
 function changeIcon(copy) {
+  if (/\(pre-merge validation\)$/i.test(copy)) return "✅";
   if (/\b(?:animat\w*|animation clips?)\b/i.test(copy)) return "🎞️";
   if (/\b(?:mesh(?:es)?|collision|walkmesh)\b/i.test(copy)) return "🧱";
   if (/\b(?:textures?|particles?|fog)\b/i.test(copy)) return "🎨";
@@ -270,9 +271,29 @@ function publicTitle(title) {
 
 function eventUpdate(body, event, org) {
   const repo = body.repository;
-  if (repo?.id === excludedRepository) return;
   const pullRequest = body.pull_request;
   if (repo?.owner?.login?.toLowerCase() !== org) return;
+
+  if (event === "workflow_run") {
+    const run = body.workflow_run;
+    if (body.action !== "completed" || run?.conclusion !== "success" ||
+        repo.private !== false || repo.visibility !== "public" ||
+        !Number.isSafeInteger(repo.id) || repo.id < 1 || !/^[\w.-]{1,100}$/.test(repo.name ?? "") ||
+        /^\.{1,2}$/.test(repo.name)) return;
+    const pr = (Array.isArray(run.pull_requests) ? run.pull_requests : [])
+      .find(item => Number.isSafeInteger(item?.number) && item.number > 0);
+    if (!pr) return;
+    const workflowName = publicTitle(run.name) ?? "CI";
+    const sha = /^[0-9a-f]{7,40}$/i.test(run.head_sha ?? "") ? run.head_sha.slice(0, 7) : "";
+    const target = sha ? `PR #${pr.number} (${sha})` : `PR #${pr.number}`;
+    const note = `${workflowName} passed on ${target} (pre-merge validation)`;
+    return {
+      repository: repo.id,
+      name: repo.name,
+      lane: "prs",
+      content: `${note}\n\nSee the change · <https://github.com/${org}/${repo.name}/pull/${pr.number}>`,
+    };
+  }
 
   if (event === "pull_request" && body.action === "closed" && pullRequest?.merged === true &&
       repo.private === true && repo.visibility === "private") {
@@ -577,7 +598,6 @@ export class ActivityFeed {
   }
 
   async publicRepository(update) {
-    if (update.repository === excludedRepository) return null;
     const now = Date.now();
     const retryAt = this.sql.exec("SELECT retry_at FROM github_backoff WHERE singleton = 1").toArray()[0]?.retry_at;
     if (retryAt > now) {
@@ -614,7 +634,7 @@ export class ActivityFeed {
   }
 
   async backfillSummary(update, receipt) {
-    if (update.repository === excludedRepository || update.repository === workshop.repository ||
+    if (update.repository === workshop.repository ||
         !/^\d+$/.test(receipt.thread) || !/^\d+$/.test(receipt.message)) return;
     const webhook = discordWebhook(this.webhook);
     if (!webhook) return;
@@ -649,7 +669,7 @@ export class ActivityFeed {
   }
 
   async backfillIntro(repository, id, name) {
-    if (repository === excludedRepository || !/^\d+$/.test(id ?? "") ||
+    if (!/^\d+$/.test(id ?? "") ||
         this.sql.exec("SELECT 1 FROM thread_intros WHERE id = ?", id).toArray().length) return;
     // An old receipt can refer to a thread that has since been replaced.
     if (!this.sql.exec("SELECT 1 FROM threads WHERE repository = ? AND id = ?", repository, id).toArray().length) return;
@@ -709,8 +729,7 @@ export class ActivityFeed {
     const result = { renamed: 0, skipped: 0, failed: 0 };
     if (!this.botToken || !/^\d+$/.test(this.forum ?? "")) return result;
     const threads = this.sql.exec(
-      "SELECT repository, lane, id FROM threads WHERE repository > 0 AND repository != ?",
-      excludedRepository,
+      "SELECT repository, lane, id FROM threads WHERE repository > 0",
     ).toArray();
     for (const { repository, lane, id } of threads) {
       try {
@@ -876,4 +895,4 @@ export class ActivityFeed {
   }
 }
 
-export { eventUpdate };
+export { eventUpdate, publicPresentation, publicPullRequestNumber };

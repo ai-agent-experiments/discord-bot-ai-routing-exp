@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import worker, { ActivityFeed, eventUpdate } from "./worker.mjs";
+import worker, { ActivityFeed, eventUpdate, publicPresentation, publicPullRequestNumber } from "./worker.mjs";
 
 test("queues each public merge, reuses repository threads, and keeps private updates anonymous", async t => {
   const messages = [];
@@ -101,7 +101,6 @@ test("queues each public merge, reuses repository threads, and keeps private upd
   assert.equal((await deliver(publicRepo, { event: "push" })).status, 204);
   assert.equal((await deliver(publicRepo, { action: "synchronize" })).status, 204);
   assert.equal((await deliver(publicRepo, { merged: false })).status, 204);
-  assert.equal((await deliver({ ...publicRepo, id: 1486314273, name: "ModSync.rs" })).status, 204);
   assert.equal(feeds.size, 0);
   const id = randomUUID();
   const first = await Promise.all([deliver(publicRepo, { id }), deliver(publicRepo, { id })]);
@@ -339,12 +338,14 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
     [102, "kotor-mcp"],
     [104, "📦 odynsscomp"],
     [105, "📦 OdyPatcher"],
+    [106, "ModSync.rs"],
   ]);
   const repos = new Map([
     [10, { id: 10, name: "kotor-mcp", stargazers_count: 14, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
     [11, { id: 11, name: "kotor-mcp", stargazers_count: 0, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
     [13, { id: 13, name: "odynsscomp", description: "NWScript compiler for KOTOR", stargazers_count: 0, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
     [14, { id: 14, name: "OdyPatcher", description: "TSLPatcher rewrite", stargazers_count: 1250, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
+    [1486314273, { id: 1486314273, name: "ModSync.rs", description: "Mod installation tool", stargazers_count: 0, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
   ]);
   t.mock.method(globalThis, "fetch", async (url, options) => {
     calls.push([url, options.method]);
@@ -356,7 +357,7 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
     assert.equal(options.headers.authorization, "Bot test-bot");
     assert.match(options.headers["user-agent"], /^DiscordBot /);
     if (options.method === "PATCH") {
-      assert.ok([101, 104].includes(id));
+      assert.ok([101, 104, 106].includes(id));
       savedNames.set(id, JSON.parse(options.body).name);
     }
     return Response.json({
@@ -379,17 +380,18 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
   assert.deepEqual({ ...feed.publicReceipt({ delivery: "before-upgrade", repository: 10, content: "" }) },
     { thread: "101", message: "201", has_summary: 0 });
   assert.equal(feed.publicReceipt({ delivery: "before-upgrade", repository: 0, content: "" }), undefined);
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 2, skipped: 3, failed: 0 });
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 3, skipped: 3, failed: 0 });
   assert.equal(savedNames.get(101), "🧰 KotOR MCP · PRs · ⭐ 14");
   assert.equal(savedNames.get(104), "⚙️ odynsscomp · PRs");
   assert.equal(savedNames.get(105), "📦 OdyPatcher");
+  assert.equal(savedNames.get(106), "📥 ModSync · PRs");
   // Updating star count triggers a fresh rename on the next reconciliation pass.
   repos.set(10, { ...repos.get(10), stargazers_count: 1500, archived: true });
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 4, failed: 0 });
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 5, failed: 0 });
   assert.equal(savedNames.get(101), "🧰 KotOR MCP · PRs · ⭐ 1.5k · 🗄️ Archived");
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 5, failed: 0 });
-  assert.equal(calls.filter(([, method]) => method === "PATCH").length, 3);
-  assert.ok(!calls.some(([url]) => url.endsWith("/100") || url.endsWith("/103") || url.endsWith("/106")));
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 6, failed: 0 });
+  assert.equal(calls.filter(([, method]) => method === "PATCH").length, 4);
+  assert.ok(!calls.some(([url]) => url.endsWith("/100") || url.endsWith("/103")));
 });
 
 test("handles deleted threads, rate limits, and 100-character limits during title reconciliation", async t => {
@@ -450,4 +452,93 @@ test("routes public GitHub activity into separate project lanes", () => {
   } }, "pull_request", "kolto-labs");
   assert.equal(pr.lane, "prs");
   assert.match(pr.content, /pull\/9>$/);
+});
+
+test("includes ModSync.rs and announces passing public PR workflow runs without blocking merge receipts", async t => {
+  const modsync = { id: 1486314273, name: "ModSync.rs", private: false, visibility: "public", owner: { login: "kolto-labs" } };
+  const modsyncMerge = eventUpdate({ repository: modsync, action: "closed", number: 12, pull_request: {
+    title: "feat: verify mod checksums", body: "", merged: true,
+  } }, "pull_request", "kolto-labs");
+  assert.equal(modsyncMerge.repository, 1486314273);
+  assert.equal(modsyncMerge.lane, "prs");
+  const modsyncView = publicPresentation(modsyncMerge.name, modsyncMerge.lane, modsyncMerge.content);
+  assert.equal(modsyncView.threadName, "📥 ModSync · PRs");
+
+  const repo = { id: 10, name: "bioware-formats", private: false, visibility: "public", owner: { login: "kolto-labs" } };
+  const ci = eventUpdate({
+    repository: repo,
+    action: "completed",
+    workflow_run: {
+      name: "CI Validation",
+      conclusion: "success",
+      head_sha: "b3535a19abcdef0123456789",
+      pull_requests: [{ number: 38 }],
+    },
+  }, "workflow_run", "kolto-labs");
+  assert.equal(ci.lane, "prs");
+  assert.match(ci.content, /CI Validation passed on PR #38 \(b3535a1\) \(pre-merge validation\)/);
+  assert.match(ci.content, /pull\/38>$/);
+  assert.equal(publicPullRequestNumber(ci.content), null);
+  const ciView = publicPresentation(ci.name, ci.lane, ci.content);
+  assert.match(ciView.message.content, /^✅ CI Validation passed on PR #38 \(b3535a1\) \(pre-merge validation\)\n/);
+
+  assert.equal(eventUpdate({
+    repository: { ...repo, private: true, visibility: "private" },
+    action: "completed",
+    workflow_run: { name: "Secret CI", conclusion: "success", head_sha: "abcdef0", pull_requests: [{ number: 1 }] },
+  }, "workflow_run", "kolto-labs"), undefined);
+  assert.equal(eventUpdate({
+    repository: repo,
+    action: "completed",
+    workflow_run: { name: "CI", conclusion: "failure", head_sha: "abcdef0", pull_requests: [{ number: 38 }] },
+  }, "workflow_run", "kolto-labs"), undefined);
+  assert.equal(eventUpdate({
+    repository: repo,
+    action: "completed",
+    workflow_run: { name: "CI", conclusion: "cancelled", head_sha: "abcdef0", pull_requests: [{ number: 38 }] },
+  }, "workflow_run", "kolto-labs"), undefined);
+  assert.equal(eventUpdate({
+    repository: repo,
+    action: "completed",
+    workflow_run: { name: "CI", conclusion: "success", head_sha: "abcdef0", pull_requests: [] },
+  }, "workflow_run", "kolto-labs"), undefined);
+
+  // Confirm pre-merge validation receipt does not collide with the subsequent PR #38 merge.
+  const db = new DatabaseSync(":memory:");
+  let alarmTime = null;
+  const messages = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (new URL(url).hostname === "api.github.com") {
+      return Response.json({ id: 10, name: "bioware-formats", private: false, visibility: "public", owner: { login: "kolto-labs" } });
+    }
+    messages.push(JSON.parse(init.body));
+    return Response.json({ channel_id: "501", id: String(600 + messages.length) });
+  });
+  const feed = new ActivityFeed({ storage: {
+    sql: { exec: (sql, ...args) => {
+      const rows = db.prepare(sql).all(...args);
+      return { toArray: () => rows };
+    } },
+    transactionSync(run) {
+      db.exec("BEGIN");
+      try { const res = run(); db.exec("COMMIT"); return res; } catch (e) { db.exec("ROLLBACK"); throw e; }
+    },
+    getAlarm: async () => alarmTime,
+    setAlarm: async time => { alarmTime = time; },
+  } }, {
+    GITHUB_ORG: "kolto-labs",
+    DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/local-test",
+  });
+  await feed.accept({ delivery: randomUUID(), ...ci });
+  await feed.alarm();
+  const merged = eventUpdate({ repository: repo, action: "closed", number: 38, pull_request: {
+    title: "chore: release main", body: "", merged: true,
+  } }, "pull_request", "kolto-labs");
+  await feed.accept({ delivery: randomUUID(), ...merged });
+  await feed.alarm();
+  assert.equal(messages.length, 2);
+  assert.match(messages[0].content, /✅ CI Validation passed on PR #38 \(b3535a1\) \(pre-merge validation\)/);
+  assert.match(messages[1].content, /Release main \(merged\)/);
+  assert.equal(db.prepare("SELECT pull_number FROM public_receipts WHERE message = '601'").get().pull_number, null);
+  assert.equal(db.prepare("SELECT pull_number FROM public_receipts WHERE message = '602'").get().pull_number, 38);
 });
