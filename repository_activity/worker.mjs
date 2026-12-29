@@ -56,6 +56,11 @@ function truncateCodePoints(text, max) {
   return chars.slice(0, max - 1).join("").trimEnd() + "…";
 }
 
+function asciiJson(value) {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, ch =>
+    "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 function projectHeading(name, lane = "prs", metadata = null) {
   const curated = projects.get(String(name ?? "").toLowerCase());
   const project = curated ?? { icon: inferProjectIcon(name, metadata), title: name, color: 0x5575B7 };
@@ -385,7 +390,11 @@ export default {
       return new Response(null, { status: 401 });
     }
     const event = request.headers.get("x-github-event");
-    if (event === "ping") return success();
+    if (event === "ping") {
+      return env.DISCORD_BOT_TOKEN && env.DISCORD_ACTIVITY_FORUM && env.FEED
+        ? env.FEED.getByName("kolto-labs").fetch("https://repository.internal/status")
+        : success();
+    }
     const delivery = request.headers.get("x-github-delivery");
     if (!/^[0-9a-f-]{36}$/i.test(delivery ?? "")) return new Response(null, { status: 400 });
     let payload;
@@ -447,6 +456,7 @@ export class ActivityFeed {
     this.sql.exec("CREATE TABLE IF NOT EXISTS pending_clue (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), delivery TEXT NOT NULL, content TEXT NOT NULL, ready_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS posted_clues (content TEXT PRIMARY KEY)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS github_backoff (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), retry_at INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS reconcile_status (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), ran_at INTEGER NOT NULL, renamed INTEGER NOT NULL, matched INTEGER NOT NULL, skipped INTEGER NOT NULL, failed INTEGER NOT NULL, threads_json TEXT NOT NULL)");
     this.storage.transactionSync(() => {
       const queueColumns = this.sql.exec("PRAGMA table_info(public_queue)").toArray();
       if (!queueColumns.length) {
@@ -468,6 +478,37 @@ export class ActivityFeed {
   }
 
   async fetch(request) {
+    if (request.method === "GET" && new URL(request.url).pathname === "/status") {
+      const row = this.sql.exec(
+        "SELECT ran_at, renamed, matched, skipped, failed, threads_json FROM reconcile_status WHERE singleton = 1",
+      ).toArray()[0];
+      if (!row) return new Response(null, { status: 204, headers: { "X-Kolto-Title-Reconcile": "pending" } });
+      let threads = [];
+      try {
+        const parsed = JSON.parse(row.threads_json);
+        if (Array.isArray(parsed)) threads = parsed;
+      } catch {
+        threads = [];
+      }
+      let threadsHeader = asciiJson(threads);
+      while (threadsHeader.length > 3000 && threads.length > 0) {
+        threads = threads.slice(0, -1);
+        threadsHeader = asciiJson(threads);
+      }
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "X-Kolto-Title-Reconcile": asciiJson({
+            at: new Date(row.ran_at).toISOString(),
+            renamed: row.renamed,
+            matched: row.matched,
+            skipped: row.skipped,
+            failed: row.failed,
+          }),
+          "X-Kolto-Title-Reconcile-Threads": threadsHeader,
+        },
+      });
+    }
     if (request.method === "POST" && new URL(request.url).pathname === "/titles") {
       const result = await this.reconcileTitles();
       return Response.json(result, { status: result.failed ? 502 : 200 });
@@ -759,6 +800,7 @@ export class ActivityFeed {
 
   async reconcileTitles() {
     const result = { renamed: 0, matched: 0, skipped: 0, failed: 0 };
+    const observed = [];
     if (!this.botToken || !/^\d+$/.test(this.forum ?? "")) return result;
     const threads = this.sql.exec(
       "SELECT repository, lane, id, name FROM threads WHERE repository > 0",
@@ -779,6 +821,7 @@ export class ActivityFeed {
           this.sql.exec("UPDATE threads SET name = ? WHERE repository = ? AND lane = ?", project.name, repository, lane);
         }
         const title = projectHeading(project.name, lane, project).threadName;
+        const hasStats = Object.hasOwn(project, "stargazers_count");
         const url = `https://discord.com/api/v10/channels/${id}`;
         const send = options => fetch(url, {
           ...options,
@@ -807,8 +850,9 @@ export class ActivityFeed {
           result.skipped++;
           continue;
         }
-        if (thread.name === title) {
+        if (thread.name === title || (!hasStats && thread.name.startsWith(`${title} · `))) {
           result.matched++;
+          observed.push({ id, name: thread.name });
           continue;
         }
         const updated = await send({ method: "PATCH", body: JSON.stringify({ name: title }) });
@@ -819,6 +863,7 @@ export class ActivityFeed {
         }
         if (!updated.ok) throw new Error(`Discord rename returned HTTP ${updated.status}`);
         result.renamed++;
+        observed.push({ id, name: title });
         console.log("Renamed public thread:", id, "->", title);
       } catch (error) {
         result.failed++;
@@ -826,6 +871,10 @@ export class ActivityFeed {
         console.warn("Repository thread title reconciliation failed:", detail);
       }
     }
+    this.sql.exec(
+      "INSERT OR REPLACE INTO reconcile_status (singleton, ran_at, renamed, matched, skipped, failed, threads_json) VALUES (1, ?, ?, ?, ?, ?, ?)",
+      Date.now(), result.renamed, result.matched, result.skipped, result.failed, JSON.stringify(observed),
+    );
     console.log("Repository thread title reconciliation:", JSON.stringify(result));
     return result;
   }

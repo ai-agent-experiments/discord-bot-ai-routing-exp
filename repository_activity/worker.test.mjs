@@ -611,3 +611,104 @@ test("reconciles thread titles during GitHub API rate limits and even when intro
   assert.equal(renamedTo, "⚙️ odynsscomp · PRs");
   assert.equal(db.prepare("SELECT name FROM threads WHERE repository = 30 AND lane = 'prs'").get().name, "odynsscomp");
 });
+
+test("preserves existing badges during GitHub rate limits and reports public reconcile status on signed ping", async t => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE threads (repository INTEGER NOT NULL, lane TEXT NOT NULL, id TEXT NOT NULL, name TEXT, PRIMARY KEY(repository, lane))");
+  db.exec("INSERT INTO threads VALUES (0, 'prs', '100', 'Workshop notes'), (10, 'prs', '101', 'kotor-mcp'), (30, 'prs', '301', 'odynsscomp'), (31, 'prs', '302', 'foreign-repo')");
+  const saved = new Map([
+    ["101", "🧰 KotOR MCP · PRs · ⭐ 14"],
+    ["301", "📦 odynsscomp"],
+    ["302", "📦 foreign-repo"],
+  ]);
+  const patches = [];
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    const target = new URL(url);
+    if (target.hostname === "api.github.com") {
+      return new Response(null, { status: 403, headers: {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(Math.ceil((Date.now() + 60000) / 1000)),
+      } });
+    }
+    if (target.hostname === "github.com") {
+      const repoName = target.pathname.split("/").at(-1);
+      const idMap = { "kotor-mcp": "10", odynsscomp: "30", "foreign-repo": "31" };
+      return new Response(`<html><head>
+        <meta name="octolytics-dimension-repository_id" content="${idMap[repoName]}" />
+        <meta name="octolytics-dimension-repository_nwo" content="kolto-labs/${repoName}" />
+        <meta name="octolytics-dimension-repository_public" content="true" />
+      </head></html>`, { headers: { "content-type": "text/html" } });
+    }
+    const id = target.pathname.split("/").at(-1);
+    if (options.method === "PATCH") {
+      const next = JSON.parse(options.body).name;
+      patches.push([id, next]);
+      saved.set(id, next);
+    }
+    return Response.json({
+      id,
+      type: 11,
+      parent_id: id === "302" ? "998" : "999",
+      name: saved.get(id),
+    });
+  });
+  const feed = new ActivityFeed({ storage: {
+    sql: { exec: (sql, ...args) => {
+      const rows = db.prepare(sql).all(...args);
+      return { toArray: () => rows };
+    } },
+    transactionSync: run => run(),
+  } }, {
+    GITHUB_ORG: "kolto-labs",
+    DISCORD_ACTIVITY_FORUM: "999",
+    DISCORD_BOT_TOKEN: "test-bot",
+  });
+  const env = {
+    GITHUB_WEBHOOK_SECRET: "ping-secret",
+    DISCORD_ACTIVITY_FORUM: "999",
+    DISCORD_BOT_TOKEN: "test-bot",
+    FEED: { getByName: () => ({ fetch: (url, init) => feed.fetch(new Request(url, init)) }) },
+  };
+  const sign = body => "sha256=" + createHmac("sha256", "ping-secret").update(body).digest("hex");
+
+  // Unsigned ping is rejected.
+  const unsigned = await worker.fetch(new Request("https://example.invalid/github", {
+    method: "POST",
+    headers: { "x-github-event": "ping", "x-hub-signature-256": "sha256=" + "0".repeat(64) },
+    body: "{}",
+  }), env);
+  assert.equal(unsigned.status, 401);
+
+  // Signed ping before any reconciliation reports pending.
+  const before = await worker.fetch(new Request("https://example.invalid/github", {
+    method: "POST",
+    headers: { "x-github-event": "ping", "x-hub-signature-256": sign("{}") },
+    body: "{}",
+  }), env);
+  assert.equal(before.status, 204);
+  assert.equal(before.headers.get("X-Kolto-Title-Reconcile"), "pending");
+
+  // Rate-limited reconciliation preserves ⭐ 14 on 101, migrates legacy 301, skips foreign 302 and private 100.
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, matched: 1, skipped: 1, failed: 0 });
+  assert.deepEqual(patches, [["301", "⚙️ odynsscomp · PRs"]]);
+
+  const after = await worker.fetch(new Request("https://example.invalid/github", {
+    method: "POST",
+    headers: { "x-github-event": "ping", "x-hub-signature-256": sign("{}") },
+    body: "{}",
+  }), env);
+  assert.equal(after.status, 204);
+  const summaryHeader = after.headers.get("X-Kolto-Title-Reconcile");
+  const threadsHeader = after.headers.get("X-Kolto-Title-Reconcile-Threads");
+  assert.match(summaryHeader, /^[\x20-\x7e]+$/);
+  assert.match(threadsHeader, /^[\x20-\x7e]+$/);
+  const summary = JSON.parse(summaryHeader);
+  assert.equal(summary.renamed, 1);
+  assert.equal(summary.matched, 1);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.failed, 0);
+  assert.deepEqual(JSON.parse(threadsHeader), [
+    { id: "101", name: "🧰 KotOR MCP · PRs · ⭐ 14" },
+    { id: "301", name: "⚙️ odynsscomp · PRs" },
+  ]);
+});
