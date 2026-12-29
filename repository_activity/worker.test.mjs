@@ -330,26 +330,41 @@ test("queues each public merge, reuses repository threads, and keeps private upd
 test("reconciles an existing project title as the bot and leaves foreign and private threads alone", async t => {
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
-  db.exec("INSERT INTO threads VALUES (0, '100'), (10, '101'), (11, '102'), (12, '103')");
+  db.exec("INSERT INTO threads VALUES (0, '100'), (10, '101'), (11, '102'), (12, '103'), (13, '104'), (14, '105'), (1486314273, '106')");
   db.exec("CREATE TABLE public_receipts (delivery TEXT PRIMARY KEY, thread TEXT NOT NULL, message TEXT NOT NULL)");
   db.exec("INSERT INTO public_receipts VALUES ('before-upgrade', '101', '201')");
   const calls = [];
-  let savedName = "kotor-mcp";
+  const savedNames = new Map([
+    [101, "kotor-mcp"],
+    [102, "kotor-mcp"],
+    [104, "📦 odynsscomp"],
+    [105, "📦 OdyPatcher"],
+  ]);
+  const repos = new Map([
+    [10, { id: 10, name: "kotor-mcp", stargazers_count: 14, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
+    [11, { id: 11, name: "kotor-mcp", stargazers_count: 0, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
+    [13, { id: 13, name: "odynsscomp", description: "NWScript compiler for KOTOR", stargazers_count: 0, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
+    [14, { id: 14, name: "OdyPatcher", description: "TSLPatcher rewrite", stargazers_count: 1250, archived: false, private: false, visibility: "public", owner: { login: "kolto-labs" } }],
+  ]);
   t.mock.method(globalThis, "fetch", async (url, options) => {
     calls.push([url, options.method]);
     const id = Number(url.split("/").at(-1));
     if (url.startsWith("https://api.github.com/")) {
-      return id === 12 ? new Response(null, { status: 404 }) : Response.json({
-        id, name: "kotor-mcp", private: false, visibility: "public", owner: { login: "kolto-labs" },
-      });
+      const repo = repos.get(id);
+      return repo ? Response.json(repo) : new Response(null, { status: 404 });
     }
     assert.equal(options.headers.authorization, "Bot test-bot");
+    assert.match(options.headers["user-agent"], /^DiscordBot /);
     if (options.method === "PATCH") {
-      assert.equal(id, 101);
-      savedName = JSON.parse(options.body).name;
+      assert.ok([101, 104].includes(id));
+      savedNames.set(id, JSON.parse(options.body).name);
     }
     return Response.json({
-      id: String(id), type: 11, parent_id: id === 101 ? "999" : "998", name: savedName,
+      id: String(id),
+      type: 11,
+      parent_id: id === 102 ? "998" : "999",
+      name: savedNames.get(id) ?? "unknown",
+      thread_metadata: { archived: id === 105, locked: false },
     });
   });
   const feed = new ActivityFeed({ storage: {
@@ -364,9 +379,55 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
   assert.deepEqual({ ...feed.publicReceipt({ delivery: "before-upgrade", repository: 10, content: "" }) },
     { thread: "101", message: "201", has_summary: 0 });
   assert.equal(feed.publicReceipt({ delivery: "before-upgrade", repository: 0, content: "" }), undefined);
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 2, failed: 0 });
-  assert.equal(savedName, "🧰 KotOR MCP · Modding tools");
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 3, failed: 0 });
-  assert.equal(calls.filter(([, method]) => method === "PATCH").length, 1);
-  assert.ok(!calls.some(([url]) => url.endsWith("/100") || url.endsWith("/103")));
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 2, skipped: 3, failed: 0 });
+  assert.equal(savedNames.get(101), "🧰 KotOR MCP · Modding tools · ⭐ 14");
+  assert.equal(savedNames.get(104), "⚙️ odynsscomp");
+  assert.equal(savedNames.get(105), "📦 OdyPatcher");
+  // Updating star count triggers a fresh rename on the next reconciliation pass.
+  repos.set(10, { ...repos.get(10), stargazers_count: 1500, archived: true });
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 4, failed: 0 });
+  assert.equal(savedNames.get(101), "🧰 KotOR MCP · Modding tools · ⭐ 1.5k · 🗄️ Archived");
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 5, failed: 0 });
+  assert.equal(calls.filter(([, method]) => method === "PATCH").length, 3);
+  assert.ok(!calls.some(([url]) => url.endsWith("/100") || url.endsWith("/103") || url.endsWith("/106")));
+});
+
+test("handles deleted threads, rate limits, and 100-character limits during title reconciliation", async t => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE threads (repository INTEGER PRIMARY KEY, id TEXT NOT NULL)");
+  db.exec("INSERT INTO threads VALUES (20, '201'), (21, '202'), (22, '203')");
+  const longName = "kotor-" + "a".repeat(94);
+  let patchedName = "";
+  let rateLimited = false;
+  const discordCalls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const id = Number(url.split("/").at(-1));
+    if (url.startsWith("https://api.github.com/")) {
+      const names = { 20: longName, 21: "kotor-decompiled-scripts", 22: "OdyPatcher" };
+      return Response.json({
+        id, name: names[id], stargazers_count: 42, private: false, visibility: "public", owner: { login: "kolto-labs" },
+      });
+    }
+    discordCalls.push([id, options.method]);
+    if (id === 202) return new Response(null, { status: 404 });
+    if (id === 203 && rateLimited) return new Response(null, { status: 429 });
+    if (options.method === "PATCH") {
+      patchedName = JSON.parse(options.body).name;
+    }
+    return Response.json({ id: String(id), type: 11, parent_id: "999", name: "old-name" });
+  });
+  const feed = new ActivityFeed({ storage: {
+    sql: { exec: (query, ...parameters) => {
+      const rows = db.prepare(query).all(...parameters);
+      return { toArray: () => rows };
+    } },
+    transactionSync: action => action(),
+  } }, {
+    GITHUB_ORG: "kolto-labs", DISCORD_ACTIVITY_FORUM: "999", DISCORD_BOT_TOKEN: "test-bot",
+  });
+  rateLimited = true;
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 1, failed: 1 });
+  assert.ok(Array.from(patchedName).length <= 100);
+  assert.ok(patchedName.endsWith(" · ⭐ 42"));
+  assert.deepEqual(discordCalls, [[201, "GET"], [201, "PATCH"], [202, "GET"], [203, "GET"]]);
 });

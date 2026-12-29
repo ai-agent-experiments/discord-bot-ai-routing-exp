@@ -34,6 +34,10 @@ The existing webhook continues to post announcements. The bot handles title
 changes, preserving the thread ID and replies.
 
 The reconciliation checks current repository visibility and verifies each
-thread's ID, type and parent forum before changing a title. Private notes and
-threads outside the configured forum are skipped. An unavailable bot credential
-leaves posting available while title reconciliation is disabled.
+thread's ID, type, parent forum, and active (non-archived/unlocked) state
+before changing a title. Dynamic titles pick an intuitive emoji for each
+project and include compact GitHub star counts (`⭐ N`) and archived status
+only when present, staying within Discord's 100-character limit. Private notes,
+excluded repositories, and threads outside the configured forum are skipped. An
+unavailable bot credential leaves posting available while title reconciliation
+is disabled.

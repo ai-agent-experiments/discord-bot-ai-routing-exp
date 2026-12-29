@@ -8,16 +8,60 @@ const suppressNotifications = 1 << 12; // Discord SUPPRESS_NOTIFICATIONS.
 const excludedRepository = 1486314273;
 const workshop = { repository: 0, name: "Workshop notes" };
 
+const discordUserAgent = "DiscordBot (https://github.com/kolto-labs, 1.0)";
+
 const projects = new Map([
   ["kotor-mcp", { icon: "🧰", title: "KotOR MCP", topic: "Modding tools", color: 0x3BAA96 }],
   ["bioware-formats", { icon: "🧩", title: "BioWare Formats", topic: "Game file libraries", color: 0x8066CC }],
 ]);
 
-function projectHeading(name) {
-  const project = projects.get(name.toLowerCase()) ??
-    { icon: "📦", title: name, color: 0x5575B7 };
+function inferProjectIcon(name, metadata) {
+  const repoName = String(name ?? "").toLowerCase();
+  const hints = [
+    repoName,
+    ...(Array.isArray(metadata?.topics) ? metadata.topics : []),
+    typeof metadata?.description === "string" ? metadata.description : "",
+  ].join(" ");
+  if (/(?:decompiled|scripts?)\b/i.test(repoName) || /\bdecompiled\b/i.test(hints)) return "📜";
+  if (/(?:comp|jit|nss|ncs)\b/i.test(repoName) || /\b(?:compiler|nwscript|bytecode)\b/i.test(hints)) return "⚙️";
+  if (/(?:patcher|installer|mod-?builds?)\b/i.test(repoName) || /\b(?:mod installer|tslpatcher)\b/i.test(hints)) return "🔧";
+  if (/(?:edit|studio|gui)\b/i.test(repoName)) return "✏️";
+  if (/(?:^|[-_.])(?:bot|cantina|trask|hk-?86)(?:$|[-_.])/i.test(repoName) || /\bdiscord bot\b/i.test(hints)) return "🤖";
+  if (/(?:pazaak|sourceport|runtime|desktop|tas)\b/i.test(repoName) || /\b(?:card game|launcher|tas toolkit)\b/i.test(hints)) return "🎮";
+  if (/(?:^site$|\.github(?:\.io)?$|holovec|docs|wiki)/i.test(repoName) || /\b(?:website|github pages|reference collection)\b/i.test(hints)) return "🌐";
+  return "📦";
+}
+
+function compactCount(value) {
+  if (!Number.isSafeInteger(value) || value <= 0) return "";
+  if (value >= 1000) {
+    const scaled = (value / 1000).toFixed(value >= 10000 ? 0 : 1).replace(/\.0$/, "");
+    return `${scaled}k`;
+  }
+  return String(value);
+}
+
+function truncateCodePoints(text, max) {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  if (max <= 1) return chars.slice(0, max).join("");
+  return chars.slice(0, max - 1).join("").trimEnd() + "…";
+}
+
+function projectHeading(name, metadata = null) {
+  const curated = projects.get(String(name ?? "").toLowerCase());
+  const project = curated ?? { icon: inferProjectIcon(name, metadata), title: name, color: 0x5575B7 };
   const heading = `${project.icon} ${project.title}`;
-  const threadName = (project.topic ? `${heading} · ${project.topic}` : heading).slice(0, 100);
+  const base = project.topic ? `${heading} · ${project.topic}` : heading;
+  const badges = [];
+  const stars = compactCount(metadata?.stargazers_count);
+  if (stars) badges.push(`⭐ ${stars}`);
+  if (metadata?.archived === true) badges.push("🗄️ Archived");
+  const suffix = badges.length ? ` · ${badges.join(" · ")}` : "";
+  const suffixLen = Array.from(suffix).length;
+  const threadName = suffix && suffixLen < 90
+    ? `${truncateCodePoints(base, 100 - suffixLen)}${suffix}`
+    : truncateCodePoints(base, 100);
   return { heading, threadName, color: project.color };
 }
 
@@ -68,8 +112,8 @@ function discordWebhook(value) {
   return url;
 }
 
-function publicPresentation(name, content) {
-  const { threadName } = projectHeading(name);
+function publicPresentation(name, content, metadata = null) {
+  const { threadName } = projectHeading(name, metadata);
   const link = content.match(/\n\nSee the change · <(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+))>$/);
   if (!link) return { threadName, message: { content } };
   const summary = content.slice(0, link.index);
@@ -598,7 +642,10 @@ export class ActivityFeed {
   async reconcileTitles() {
     const result = { renamed: 0, skipped: 0, failed: 0 };
     if (!this.botToken || !/^\d+$/.test(this.forum ?? "")) return result;
-    const threads = this.sql.exec("SELECT repository, id FROM threads WHERE repository > 0").toArray();
+    const threads = this.sql.exec(
+      "SELECT repository, id FROM threads WHERE repository > 0 AND repository != ?",
+      excludedRepository,
+    ).toArray();
     for (const { repository, id } of threads) {
       try {
         const project = await this.publicRepository({ repository });
@@ -606,27 +653,47 @@ export class ActivityFeed {
           result.skipped++;
           continue;
         }
-        const title = projectHeading(project.name).threadName;
+        const title = projectHeading(project.name, project).threadName;
         const url = `https://discord.com/api/v10/channels/${id}`;
         const send = options => fetch(url, {
           ...options,
-          headers: { authorization: `Bot ${this.botToken}`, "content-type": "application/json" },
+          headers: {
+            authorization: `Bot ${this.botToken}`,
+            "content-type": "application/json",
+            "user-agent": discordUserAgent,
+          },
           redirect: "error",
           signal: AbortSignal.timeout(5000),
         });
         const response = await send({ method: "GET" });
+        if (response.status === 404) {
+          result.skipped++;
+          continue;
+        }
+        if (response.status === 429) {
+          console.warn("Discord rate limited repository thread title reconciliation");
+          result.failed++;
+          break;
+        }
         if (!response.ok) throw new Error(`Discord read returned HTTP ${response.status}`);
         const thread = await response.json();
-        if (thread.id !== id || thread.parent_id !== this.forum || thread.type !== 11 || thread.name === title) {
+        if (thread.id !== id || thread.parent_id !== this.forum || thread.type !== 11 ||
+            thread.thread_metadata?.archived || thread.thread_metadata?.locked || thread.name === title) {
           result.skipped++;
           continue;
         }
         const updated = await send({ method: "PATCH", body: JSON.stringify({ name: title }) });
+        if (updated.status === 429) {
+          console.warn("Discord rate limited repository thread rename");
+          result.failed++;
+          break;
+        }
         if (!updated.ok) throw new Error(`Discord rename returned HTTP ${updated.status}`);
         result.renamed++;
-      } catch {
+      } catch (error) {
         result.failed++;
-        console.warn("Repository thread title reconciliation failed");
+        const detail = error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, "[redacted]").slice(0, 140) : "unknown";
+        console.warn("Repository thread title reconciliation failed:", detail);
       }
     }
     return result;
@@ -663,7 +730,7 @@ export class ActivityFeed {
 
   async publish({ delivery, repository, name, content }, metadata) {
     const { threadName, message: payload } = metadata
-      ? publicPresentation(name, content)
+      ? publicPresentation(name, content, metadata)
       : { threadName: name, message: { content } };
     const webhook = discordWebhook(this.webhook);
     if (!webhook) return new Response(null, { status: 503 });
@@ -677,7 +744,7 @@ export class ActivityFeed {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "user-agent": "DiscordBot (https://github.com/kolto-labs, 1.0)",
+        "user-agent": discordUserAgent,
       },
       body: JSON.stringify({
         ...payload,
