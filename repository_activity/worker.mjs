@@ -758,7 +758,7 @@ export class ActivityFeed {
   }
 
   async reconcileTitles() {
-    const result = { renamed: 0, skipped: 0, failed: 0 };
+    const result = { renamed: 0, matched: 0, skipped: 0, failed: 0 };
     if (!this.botToken || !/^\d+$/.test(this.forum ?? "")) return result;
     const threads = this.sql.exec(
       "SELECT repository, lane, id, name FROM threads WHERE repository > 0",
@@ -803,8 +803,12 @@ export class ActivityFeed {
         if (!response.ok) throw new Error(`Discord read returned HTTP ${response.status}`);
         const thread = await response.json();
         if (thread.id !== id || thread.parent_id !== this.forum || thread.type !== 11 ||
-            thread.thread_metadata?.archived || thread.thread_metadata?.locked || thread.name === title) {
+            thread.thread_metadata?.archived || thread.thread_metadata?.locked) {
           result.skipped++;
+          continue;
+        }
+        if (thread.name === title) {
+          result.matched++;
           continue;
         }
         const updated = await send({ method: "PATCH", body: JSON.stringify({ name: title }) });
@@ -815,6 +819,7 @@ export class ActivityFeed {
         }
         if (!updated.ok) throw new Error(`Discord rename returned HTTP ${updated.status}`);
         result.renamed++;
+        console.log("Renamed public thread:", id, "->", title);
       } catch (error) {
         result.failed++;
         const detail = error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, "[redacted]").slice(0, 140) : "unknown";

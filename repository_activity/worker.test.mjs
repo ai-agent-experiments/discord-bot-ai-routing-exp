@@ -380,16 +380,16 @@ test("reconciles an existing project title as the bot and leaves foreign and pri
   assert.deepEqual({ ...feed.publicReceipt({ delivery: "before-upgrade", repository: 10, content: "" }) },
     { thread: "101", message: "201", has_summary: 0 });
   assert.equal(feed.publicReceipt({ delivery: "before-upgrade", repository: 0, content: "" }), undefined);
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 3, skipped: 3, failed: 0 });
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 3, matched: 0, skipped: 3, failed: 0 });
   assert.equal(savedNames.get(101), "🧰 KotOR MCP · PRs · ⭐ 14");
   assert.equal(savedNames.get(104), "⚙️ odynsscomp · PRs");
   assert.equal(savedNames.get(105), "📦 OdyPatcher");
   assert.equal(savedNames.get(106), "📥 ModSync · PRs");
   // Updating star count triggers a fresh rename on the next reconciliation pass.
   repos.set(10, { ...repos.get(10), stargazers_count: 1500, archived: true });
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 5, failed: 0 });
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, matched: 2, skipped: 3, failed: 0 });
   assert.equal(savedNames.get(101), "🧰 KotOR MCP · PRs · ⭐ 1.5k · 🗄️ Archived");
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, skipped: 6, failed: 0 });
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 0, matched: 3, skipped: 3, failed: 0 });
   assert.equal(calls.filter(([, method]) => method === "PATCH").length, 4);
   assert.ok(!calls.some(([url]) => url.endsWith("/100") || url.endsWith("/103")));
 });
@@ -428,7 +428,7 @@ test("handles deleted threads, rate limits, and 100-character limits during titl
     GITHUB_ORG: "kolto-labs", DISCORD_ACTIVITY_FORUM: "999", DISCORD_BOT_TOKEN: "test-bot",
   });
   rateLimited = true;
-  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, skipped: 1, failed: 1 });
+  assert.deepEqual(await feed.reconcileTitles(), { renamed: 1, matched: 0, skipped: 1, failed: 1 });
   assert.ok(Array.from(patchedName).length <= 100);
   assert.ok(patchedName.endsWith(" · ⭐ 42"));
   assert.deepEqual(discordCalls, [[201, "GET"], [201, "PATCH"], [202, "GET"], [203, "GET"]]);
