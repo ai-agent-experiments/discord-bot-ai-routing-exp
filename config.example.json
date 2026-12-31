@@ -23,5 +23,9 @@
       ]
     }
   ],
-  "skills": {}
+  "skills": {},
+  "activation": {
+    "enabled": true,
+    "question_words": "why|how|what|who|help|explain|suggest|write|make|build|generate|ideas|thoughts|reply|tell|show|find|check|create"
+  }
 }

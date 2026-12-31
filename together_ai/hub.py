@@ -9,7 +9,7 @@ import uuid
 
 import discord
 
-from .bot import Together, has_image_attachment
+from .bot import Together, has_image_attachment, publicly_readable
 
 
 def telemetry_value(value):
@@ -301,9 +301,7 @@ class HubTogether(Together):
                 message.channel.owner_id == self.user.id
                 or self.store.conversation(str(message.channel.id))
             )
-            public_channel = isinstance(message.channel, discord.TextChannel) and (
-                message.channel.permissions_for(message.guild.default_role).view_channel
-            )
+            public_channel = publicly_readable(message.channel, message.guild)
             directed = (
                 in_thread
                 or self.user in message.mentions
