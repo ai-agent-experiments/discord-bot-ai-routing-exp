@@ -713,3 +713,61 @@ test("preserves existing badges during GitHub rate limits and reports public rec
     { id: "301", name: "⚙️ odynsscomp · PRs" },
   ]);
 });
+
+
+test("opened PR with Discord update summary does not block subsequent merge announcement", async t => {
+  const repo = { id: 20, name: "kotor-decompiled-scripts", private: false, visibility: "public", owner: { login: "kolto-labs" }, default_branch: "main" };
+  const db = new DatabaseSync(":memory:");
+  let alarmTime = null;
+  const messages = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (new URL(url).hostname === "api.github.com") {
+      return Response.json(repo);
+    }
+    messages.push(JSON.parse(init.body));
+    return Response.json({ channel_id: "701", id: String(800 + messages.length) });
+  });
+  const feed = new ActivityFeed({ storage: {
+    sql: { exec: (sql, ...args) => {
+      const rows = db.prepare(sql).all(...args);
+      return { toArray: () => rows };
+    } },
+    transactionSync(run) {
+      db.exec("BEGIN");
+      try { const res = run(); db.exec("COMMIT"); return res; } catch (e) { db.exec("ROLLBACK"); throw e; }
+    },
+    getAlarm: async () => alarmTime,
+    setAlarm: async time => { alarmTime = time; },
+  } }, {
+    GITHUB_ORG: "kolto-labs",
+    DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/1/local-test",
+  });
+
+  const opened = eventUpdate({
+    repository: repo,
+    action: "opened",
+    number: 265,
+    pull_request: { title: "feat: decompile script", body: "## Discord update\nAdds decompiled script.", merged: false },
+  }, "pull_request", "kolto-labs");
+  const openedRes = await feed.accept({ delivery: randomUUID(), ...opened });
+  assert.equal(openedRes.status, 202);
+  await feed.alarm();
+
+  const merged = eventUpdate({
+    repository: repo,
+    action: "closed",
+    number: 265,
+    pull_request: { title: "feat: decompile script", body: "## Discord update\nAdds decompiled script.", merged: true },
+  }, "pull_request", "kolto-labs");
+  const mergedRes = await feed.accept({ delivery: randomUUID(), ...merged });
+  assert.equal(mergedRes.status, 202);
+  await feed.alarm();
+
+  const dupMergedRes = await feed.accept({ delivery: randomUUID(), ...merged });
+  assert.equal(dupMergedRes.status, 204);
+  assert.equal(dupMergedRes.headers.get("X-Kolto-PR-Summary"), "confirmed");
+
+  assert.equal(messages.length, 2);
+  assert.equal(db.prepare("SELECT pull_number FROM public_receipts WHERE message = '801'").get().pull_number, null);
+  assert.equal(db.prepare("SELECT pull_number FROM public_receipts WHERE message = '802'").get().pull_number, 265);
+});

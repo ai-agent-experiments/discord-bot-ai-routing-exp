@@ -353,6 +353,7 @@ function eventUpdate(body, event, org) {
     repository: repo.id,
     name: repo.name,
     lane,
+    pullNumber: event === "pull_request" && actionLabel === "merged" ? number : null,
     content: `${note}\n\nSee the change · <https://github.com/${org}/${repo.name}/${path}/${number}>`,
   };
 }
@@ -466,10 +467,13 @@ export class ActivityFeed {
     this.storage.transactionSync(() => {
       const queueColumns = this.sql.exec("PRAGMA table_info(public_queue)").toArray();
       if (!queueColumns.length) {
-        this.sql.exec("CREATE TABLE public_queue (delivery TEXT PRIMARY KEY, repository INTEGER NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL DEFAULT 'prs', content TEXT NOT NULL, first_at INTEGER NOT NULL, ready_at INTEGER NOT NULL, last_error TEXT)");
+        this.sql.exec("CREATE TABLE public_queue (delivery TEXT PRIMARY KEY, repository INTEGER NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL DEFAULT 'prs', content TEXT NOT NULL, pull_number INTEGER, first_at INTEGER NOT NULL, ready_at INTEGER NOT NULL, last_error TEXT)");
       } else {
         if (!queueColumns.some(column => column.name === "lane")) {
           this.sql.exec("ALTER TABLE public_queue ADD COLUMN lane TEXT NOT NULL DEFAULT 'prs'");
+        }
+        if (!queueColumns.some(column => column.name === "pull_number")) {
+          this.sql.exec("ALTER TABLE public_queue ADD COLUMN pull_number INTEGER");
         }
         if (!queueColumns.some(column => column.name === "last_error")) {
           this.sql.exec("ALTER TABLE public_queue ADD COLUMN last_error TEXT");
@@ -581,11 +585,14 @@ export class ActivityFeed {
     }
   }
 
-  publicReceipt({ delivery, repository, content }) {
+  publicReceipt({ delivery, repository, content, pullNumber, pull_number }) {
     if (repository === workshop.repository) return;
+    const resolvedPull = pullNumber !== undefined ? pullNumber
+      : pull_number !== undefined ? pull_number
+      : publicPullRequestNumber(content);
     return this.sql.exec(
       "SELECT thread, message, has_summary FROM public_receipts WHERE delivery = ? OR (repository = ? AND pull_number = ?)",
-      delivery, repository, publicPullRequestNumber(content),
+      delivery, repository, resolvedPull,
     ).toArray()[0];
   }
 
@@ -642,8 +649,8 @@ export class ActivityFeed {
     }
 
     this.storage.transactionSync(() => {
-      this.sql.exec("INSERT OR IGNORE INTO public_queue (delivery, repository, name, lane, content, first_at, ready_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        delivery, repository, name, lane, content, now, now);
+      this.sql.exec("INSERT OR IGNORE INTO public_queue (delivery, repository, name, lane, content, pull_number, first_at, ready_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        delivery, repository, name, lane, content, update.pullNumber ?? null, now, now);
       this.recordDelivery(delivery, now);
     });
     await this.schedule();
@@ -927,7 +934,7 @@ export class ActivityFeed {
     });
   }
 
-  async publish({ delivery, repository, name, lane = "prs", content }, metadata) {
+  async publish({ delivery, repository, name, lane = "prs", content, pull_number }, metadata) {
     const { threadName, message: payload } = metadata
       ? publicPresentation(name, lane, content, metadata)
       : { threadName: name, message: { content } };
@@ -997,8 +1004,9 @@ export class ActivityFeed {
         this.sql.exec("DELETE FROM pending_clue WHERE singleton = 1");
       } else {
         if (/^\d+$/.test(message.id ?? "")) {
+          const resolvedPull = pull_number !== undefined ? pull_number : publicPullRequestNumber(content);
           this.sql.exec("INSERT OR REPLACE INTO public_receipts (delivery, thread, message, repository, pull_number, has_summary) VALUES (?, ?, ?, ?, ?, 1)",
-            delivery, message.channel_id ?? thread, message.id, repository, publicPullRequestNumber(content));
+            delivery, message.channel_id ?? thread, message.id, repository, resolvedPull);
         }
         this.sql.exec("DELETE FROM public_queue WHERE delivery = ?", delivery);
       }
