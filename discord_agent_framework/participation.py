@@ -40,10 +40,11 @@ class ParticipationPolicy:
             return ParticipationDecision(False, "private-unaddressed")
         if competing_human_reply and not explicit:
             return ParticipationDecision(False, "human-replied-first")
-        if not explicit and not self._question_re.search(message.content):
+        if not explicit and not ("?" in message.content or self._question_re.search(message.content)):
             return ParticipationDecision(False, "no-question-signal", wait_for_humans=True)
         current = monotonic() if now is None else now
-        if not explicit and current - self._last_unsolicited.get(message.author_id, 0.0) < self.cooldown_seconds:
+        last = self._last_unsolicited.get(message.author_id)
+        if not explicit and last is not None and current - last < self.cooldown_seconds:
             return ParticipationDecision(False, "cooldown", wait_for_humans=True)
         if not explicit:
             self._last_unsolicited[message.author_id] = current

@@ -951,12 +951,15 @@ class Together(discord.Client):
             pending.cancel()
         addressed_elsewhere = any(user.id != self.user.id for user in message.mentions)
         activation = self.config.get("activation", {})
-        question_words = activation.get(
-            "question_words",
-            "why|how|what|who|help|explain|suggest|write|make|build|generate|ideas|thoughts|reply|tell|show|find|check|create",
-        )
-        eligible = "?" in message.content or re.search(
-            rf"\b({question_words})\b", message.content, re.I,
+        question_words = str(
+            activation.get(
+                "question_words",
+                "why|how|what|who|help|explain|suggest|write|make|build|generate|ideas|thoughts|reply|tell|show|find|check|create",
+            )
+        ).strip()
+        eligible = "?" in message.content or (
+            bool(question_words)
+            and bool(re.search(rf"\b({question_words})\b", message.content, re.I))
         )
         if settings["level"] == "balanced":
             eligible = eligible or (
