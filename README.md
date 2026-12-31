@@ -144,3 +144,7 @@ Use Edit request on a completed card or @mention the parent in its thread to ref
 The maintenance preset runs within `bot-hub.service` using its private configuration. Together AI ignores the management channel and its threads so the maintenance preset owns that conversation. Both Discord identities run on this host.
 
 The parent defaults to `auto/best-free`. Planning uses staged edits and a finish tool, detects repeated inspection calls, and asks for a final proposal when inspection repeats.
+
+## Kolto Bot Kit
+
+`src/kolto_bot_kit/` was merged from `kolto-labs/cantina_oldrepo` (`main` @ `39555f1`) and provides Kolto Labs identity and runtime policy adapters (`KoltoBotIdentity`, `KoltoRuntime`) built on `discord_agent_framework`.
